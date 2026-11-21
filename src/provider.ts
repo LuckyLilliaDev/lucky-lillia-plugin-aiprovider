@@ -1,4 +1,4 @@
-import { Context, Service } from '@luckylillia/plugin-sdk'
+import { Context, Service } from '@luckylillia-dev/plugin-sdk'
 import type {
   AiError as AiErrorShape, AiErrorKind, AiProvider as AiProviderApi, AiInfo, ChatMessage, ChatOptions, ChatPart, ChatResult,
 } from './types.js'

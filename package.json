@@ -1,6 +1,6 @@
 {
-  "name": "@luckylillia/plugin-aiprovider",
-  "version": "1.0.1",
+  "name": "@luckylillia-dev/plugin-aiprovider",
+  "version": "1.0.2",
   "description": "Configure OpenAI-compatible AI services and model lists for other plugins",
   "author": "linyuchen",
   "repository": {
@@ -33,10 +33,10 @@
     "luckylillia-plugin"
   ],
   "peerDependencies": {
-    "@luckylillia/plugin-sdk": "^1.0.0"
+    "@luckylillia-dev/plugin-sdk": "^1.0.0"
   },
   "devDependencies": {
-    "@luckylillia/plugin-sdk": "^1.0.1",
+    "@luckylillia-dev/plugin-sdk": "npm:@luckylillia/plugin-sdk@^1.0.1",
     "@types/node": "^24.12.4",
     "cordis": "4.0.0-rc.11",
     "typescript": "^7.0.2",

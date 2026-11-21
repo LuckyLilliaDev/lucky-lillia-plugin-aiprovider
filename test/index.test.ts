@@ -1,6 +1,6 @@
 import { createServer, AddressInfo } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createTestApp, type TestApp } from '@luckylillia/plugin-sdk/testing'
+import { createTestApp, type TestApp } from '@luckylillia-dev/plugin-sdk/testing'
 import * as Provider from '../src/index.js'
 import { AiProviderService } from '../src/provider.js'
 import type { AiError } from '../src/types.js'

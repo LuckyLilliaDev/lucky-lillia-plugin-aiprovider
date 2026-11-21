@@ -1,5 +1,5 @@
 // What other plugins see of the provider: `inject: ['ai']`, then `ctx.ai`. They import these types only
-// (`import type ... from '@luckylillia/plugin-aiprovider'`), never the code.
+// (`import type ... from '@luckylillia-dev/plugin-aiprovider'`), never the code.
 
 export interface AiInfo {
   /** The provider endpoint a plugin passes as `ai` */

@@ -1,7 +1,7 @@
 // Plain ES module, no build step: React and the SDK come from the WebUI's import map.
 import { createElement as h, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Icon, SchemaForm, SelectInput, usePluginConfig, usePluginContext } from '@luckylillia/plugin-sdk/webui'
+import { Icon, SchemaForm, SelectInput, usePluginConfig, usePluginContext } from '@luckylillia-dev/plugin-sdk/webui'
 
 const errorStyle = { color: 'rgb(239 68 68)', fontSize: 12, overflowWrap: 'anywhere' }
 const mutedStyle = { fontSize: 12, lineHeight: 1.6 }
@@ -448,7 +448,11 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
       }
       entry = editableAi({ ...draft, name, baseUrl })
     }
-    if (!onConfirm(entry)) setSubmitError('配置已更新，请关闭弹框后重新打开。')
+    setSubmitError('')
+    // Saved at once: the dialog closes when the save succeeds and stays open with the errors when it does not
+    const result = onConfirm(entry)
+    if (result === false) setSubmitError('配置已更新，请关闭弹框后重新打开。')
+    else result.then(saved => { if (!saved) setSubmitError('保存失败，请按提示修改后重试。') })
   }
 
   return createPortal(h('div', {
@@ -469,7 +473,7 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
       stale ? '配置已更新，请取消并重新打开编辑。' : submitError),
     removing
       ? h('p', { className: 'text-sm text-theme-secondary', style: { margin: 0, lineHeight: 1.8, overflowWrap: 'anywhere' } },
-        `删除「${dialog.original.name}」？保存配置后，使用它的插件需要重新选择服务。`)
+        `删除「${dialog.original.name}」？删除后，使用它的插件需要重新选择服务。`)
       : h('fieldset', { disabled: disabled || stale, style: { border: 0, padding: 0, margin: 0, minWidth: 0 } },
         h(AiEditor, { ai: draft, source: dialog.source, schema: endpointSchema(schema), embedded: true,
           errors: { ...errors, ...localErrors },
@@ -478,7 +482,8 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
   ),
   h('div', { className: 'border-theme-divider', style: { ...line, justifyContent: 'flex-end', padding: '16px 20px', borderTopWidth: 1, flexShrink: 0 } },
     h('button', { type: 'button', className: 'btn-glass', disabled, onClick: close, 'data-initial-focus': removing ? true : undefined }, '取消'),
-    h('button', { type: 'submit', className: 'btn-primary', disabled: disabled || stale }, removing ? '删除服务' : '确定'),
+    h('button', { type: 'submit', className: 'btn-primary', disabled: disabled || stale },
+      disabled ? '保存中…' : removing ? '删除服务' : '确定'),
   ),
   )), document.body)
 }
@@ -549,40 +554,65 @@ function ProviderPage() {
       original: index === undefined ? undefined : current.value.ais[index],
       source: index === undefined ? undefined : current.rows[index].source })
   }
+  /** Saves `value` at once; resolves whether it saved. A successful save reloads the config, which resets the editor. */
+  const commit = async value => {
+    if (operation.current) return false
+    operation.current = true
+    lastAttempt.current = value
+    try {
+      const saved = await latest.current.save(value)
+      if (saved) cached = { at: 0, promise: undefined }
+      return saved
+    } finally { operation.current = false }
+  }
   const confirm = entry => {
     const current = editor.current
-    if (latest.current.saving || current.base !== dialog.base || current.value !== dialog.snapshot) return false
+    if (latest.current.saving || operation.current || current.base !== dialog.base || current.value !== dialog.snapshot) return false
     const nextAis = [...current.value.ais]
     const rows = [...current.rows]
     let nextDefault = current.value.default
+    let target = nextAis.length
     if (dialog.kind === 'add') {
       nextAis.push(entry)
       rows.push({ id: ++nextRowId, source: undefined })
     } else {
       const index = rows.findIndex(row => row.id === dialog.id)
       if (index < 0) return false
+      target = index
       if (dialog.kind === 'remove') { nextAis.splice(index, 1); rows.splice(index, 1) }
       else nextAis[index] = entry
       if (nextDefault?.trim() === dialog.original.name?.trim()) nextDefault = entry?.name ?? ''
     }
-    stage({ ...current.value, ais: nextAis, default: nextDefault }, rows)
-    setDialog(null)
-    return true
+    const value = { ...current.value, ais: nextAis, default: nextDefault }
+    // The save's errors are shown in the dialog, which stays open until it succeeds
+    setDialog(previous => previous && { ...previous, attempt: value, target })
+    return commit(value).then((saved) => {
+      if (saved) setDialog(null)
+      return saved
+    })
   }
-  const setDefault = id => {
+  const setDefault = async id => {
     const current = editor.current
     if (latest.current.saving || operation.current) return
     const index = current.rows.findIndex(row => row.id === id)
-    if (index >= 0) stage({ ...current.value, default: current.value.ais[index].name?.trim() ?? '' })
+    if (index < 0) return
+    const value = { ...current.value, default: current.value.ais[index].name?.trim() ?? '' }
+    // Kept as a change when the save fails, so the errors show and it can be saved again
+    if (!await commit(value)) stage(value)
   }
   const save = async () => {
     const current = editor.current
     if (dialog || operation.current || !current.value || current.base !== latest.current.value) return
-    operation.current = true
-    lastAttempt.current = current.value
-    try {
-      if (await latest.current.save(current.value)) cached = { at: 0, promise: undefined }
-    } finally { operation.current = false }
+    await commit(current.value)
+  }
+  /** Errors of the dialog's last save, for the service it edits */
+  const dialogErrors = () => {
+    if (!dialog?.attempt || lastAttempt.current !== dialog.attempt) return {}
+    const prefix = `ais.${dialog.target}`
+    const own = Object.fromEntries(Object.entries(config.errors).filter(([path]) => path === prefix || path.startsWith(`${prefix}.`))
+      .map(([path, error]) => [path === prefix ? '' : path.slice(prefix.length + 1), error]))
+    const general = config.errors[''] || config.errors.ais || config.errors.default
+    return general && !own[''] ? { ...own, '': general } : own
   }
 
   return h('div', { className: 'card', style: { padding: 24 } },
@@ -605,11 +635,13 @@ function ProviderPage() {
             onDefault: () => setDefault(state.rows[index].id),
           }))),
     (errors[''] || errors.ais) && h('p', { style: errorStyle, role: 'alert' }, errors[''] || errors.ais),
-    config.value && !config.error && h('div', { style: { ...line, justifyContent: 'flex-end', marginTop: 24 } },
-      h('button', { type: 'button', className: 'btn-primary', disabled: config.saving || !dirty, onClick: save }, config.saving ? '保存中…' : '保存配置'),
+    // Changes save as they are made; only one whose save failed is left to save again
+    config.value && !config.error && dirty && h('div', { style: { ...line, justifyContent: 'flex-end', marginTop: 24 } },
+      h('button', { type: 'button', className: 'btn-primary', disabled: config.saving, onClick: save }, config.saving ? '保存中…' : '重新保存'),
     ),
-    dialog && h(ServiceDialog, { dialog, schema: config.schema, errors: rowErrors(dialog.index),
-      stale: dialog.base !== state.base || dialog.snapshot !== state.value, disabled: config.saving,
+    dialog && h(ServiceDialog, { dialog, schema: config.schema, errors: dialogErrors(),
+      // Its own save reloads the config before it closes: that is no change made elsewhere
+      stale: !dialog.attempt && (dialog.base !== state.base || dialog.snapshot !== state.value), disabled: config.saving,
       onConfirm: confirm, onClose: () => setDialog(null), returnFocus: addButton }),
   )
 }
