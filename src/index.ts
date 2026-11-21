@@ -1,4 +1,4 @@
-import { Context, Schema } from '@luckylillia/plugin-sdk'
+import { Context, Schema } from '@luckylillia-dev/plugin-sdk'
 import { AiEntry, AiError, AiProviderService, ProviderSettings, ProviderState } from './provider.js'
 
 export type * from './types.js'
