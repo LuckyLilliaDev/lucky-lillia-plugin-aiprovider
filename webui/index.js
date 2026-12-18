@@ -4,17 +4,91 @@ import { createPortal } from 'react-dom'
 import { Icon, SchemaForm, SelectInput, usePluginConfig, usePluginContext } from '@luckylillia-dev/plugin-sdk/webui'
 
 const errorStyle = { color: 'rgb(239 68 68)', fontSize: 12, overflowWrap: 'anywhere' }
-const mutedStyle = { fontSize: 12, lineHeight: 1.6 }
-const stack = { display: 'grid', gap: 8, minWidth: 0 }
+const mutedStyle = { fontSize: 12, lineHeight: 1.6, overflowWrap: 'anywhere', minWidth: 0 }
+const stack = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }
 const line = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }
+const nowrapBtn = { flexShrink: 0, whiteSpace: 'nowrap' }
+const headerCss = `
+.ai-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 10px;
+  margin-bottom: clamp(16px, 4vw, 24px);
+}
+.ai-header-icon {
+  grid-column: 1;
+  grid-row: 1;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+.ai-header-title {
+  grid-column: 2;
+  grid-row: 1;
+  margin: 0;
+  min-width: 0;
+}
+.ai-header-action {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+.ai-header-desc {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 640px) {
+  .ai-header {
+    row-gap: 4px;
+    column-gap: 14px;
+  }
+  .ai-header-icon {
+    grid-row: 1 / 3;
+    width: 48px;
+    height: 48px;
+  }
+  .ai-header-desc {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .ai-header-action {
+    grid-row: 1 / 3;
+  }
+}
+`
 const messageOf = error => error instanceof Error ? error.message : String(error)
 const isSecretMask = value => typeof value === 'string' && (value === '********' || value.startsWith('********#'))
 const uniqueModels = models => [...new Set(models.filter(model => typeof model === 'string').map(model => model.trim()).filter(Boolean))]
 const modelsOf = ai => uniqueModels(Array.isArray(ai?.models) ? ai.models : ai?.model ? [ai.model] : [])
 
+const DEFAULT_GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta'
+const DEFAULT_ANTHROPIC_URL = 'https://api.anthropic.com/v1'
+const API_TYPE_OPTIONS = [
+  { value: 'openai', label: 'OpenAI 兼容（OpenAI、DeepSeek、Ollama 等）' },
+  { value: 'gemini', label: 'Google Gemini 原生接口' },
+  { value: 'anthropic', label: 'Anthropic Claude 原生接口' },
+]
+const isOfficialGeminiNativeUrl = url => typeof url === 'string'
+  && /^https:\/\/generativelanguage\.googleapis\.com(?::443)?(?:\/(?:v1|v1beta|v1alpha)(?:\/models\/.*)?)?\/?$/i.test(url.trim())
+const isOfficialAnthropicNativeUrl = url => typeof url === 'string'
+  && /^https:\/\/api\.anthropic\.com(?::443)?(?:\/v1(?:\/messages)?)?\/?$/i.test(url.trim())
+const effectiveApiType = ai => ai?.apiType === 'gemini' || isOfficialGeminiNativeUrl(ai?.baseUrl)
+  ? 'gemini'
+  : ai?.apiType === 'anthropic' || isOfficialAnthropicNativeUrl(ai?.baseUrl)
+    ? 'anthropic'
+    : 'openai'
+
 function editableAi(ai) {
   const { model, vision, ...current } = ai
-  return { apiKey: '', proxy: true, timeout: 120000, headers: {}, body: {}, ...current, models: modelsOf(ai) }
+  return {
+    apiType: effectiveApiType(ai), apiKey: '', proxy: true, timeout: 120000, tools: true, sendReasoning: 'auto', headers: {}, body: {},
+    ...current, models: modelsOf(ai),
+  }
 }
 
 // Dropdowns share a short-lived request; saving the provider invalidates it.
@@ -62,16 +136,20 @@ function ProviderListNotice({ state, reload }) {
   const text = !state ? '正在加载服务…'
     : state.failed ? `无法读取服务列表：${state.failed}` : ''
   return text && h('div', { style: line },
-    h('span', { className: 'text-theme-muted', style: mutedStyle }, text),
-    state?.failed && h('button', { type: 'button', className: 'btn-glass text-xs', onClick: reload }, '重试'),
+    h('span', { className: 'text-theme-muted', style: { ...mutedStyle, flex: '1 1 160px' } }, text),
+    state?.failed && h('button', { type: 'button', className: 'btn-glass text-xs', style: nowrapBtn, onClick: reload }, '重试'),
   )
 }
 
 function EmptyServiceField({ provider, hint, error }) {
   const ctx = usePluginContext()
+  const label = provider === 'openai' ? '无可用的 OpenAI 官方服务，请先'
+    : provider === 'gemini' ? '无可用的 Gemini 官方服务，请先'
+      : provider === 'anthropic' ? '无可用的 Anthropic 官方服务，请先'
+        : '无可用 AI 服务，请先'
   return h('div', { style: stack },
     h('span', { className: 'text-theme-muted', style: mutedStyle },
-      provider === 'openai' ? '无可用的 OpenAI 官方服务，请先' : '无可用服务，请先',
+      label,
       h('a', { href: ctx.pageHref('settings'), className: 'text-pink-500 underline underline-offset-2' }, '设置'),
     ),
     typeof hint === 'string' && hint && h('span', { className: 'text-theme-muted', style: mutedStyle }, hint),
@@ -88,7 +166,10 @@ function AiField({ value, onChange, error, meta }) {
   if (ready && !ais.length) return h(EmptyServiceField, { provider, hint: meta?.extra?.emptyHint, error })
   if (provider) {
     const invalid = ready && !!value && !ais.some(ai => ai.name === value)
-    const providerLabel = provider === 'openai' ? 'OpenAI 官方服务' : `${provider} 服务`
+    const providerLabel = provider === 'openai' ? 'OpenAI 官方服务'
+      : provider === 'gemini' ? 'Gemini 官方服务'
+        : provider === 'anthropic' ? 'Anthropic 官方服务'
+          : `${provider} 服务`
     const options = ais.map(ai => ({ value: ai.name, label: ai.name }))
     const selected = value || ais.find(ai => ai.name === state?.default)?.name || ais[0]?.name || ''
     const placeholder = !state ? '正在加载服务…' : state.failed ? '服务列表未加载' : `请选择 ${providerLabel}`
@@ -141,7 +222,7 @@ function AiModelField({ value, onChange, error }) {
 const KIND_TEXT = {
   config: '设置有误', auth: 'Key 不对或没有权限', quota: '余额或额度用完了',
   'rate-limit': '请求太频繁了', request: '请求被拒绝，请检查模型名称', server: '对方服务出错',
-  network: '无法连接，请检查地址和代理', timeout: '超时', response: '无法读取回答，请检查接口是否兼容 OpenAI',
+  network: '无法连接，请检查地址和代理', timeout: '超时', response: '无法读取回答，请检查接口类型和地址是否正确',
 }
 
 function TestResult({ result, signature }) {
@@ -173,20 +254,24 @@ function ApiKeyField({ value = '', onChange, error }) {
   const cleared = useRef(false)
   const stored = isSecretMask(value)
   if (stored) { lastMask.current = value; cleared.current = false }
+  const showReveal = !stored && !!value
+  const showClear = !!(value || lastMask.current)
   return h('div', { style: stack },
     h('label', { htmlFor: id, className: 'text-sm font-medium text-theme-secondary' }, 'API Key'),
-    h('div', { style: { display: 'flex', gap: 8 } },
-      h('input', { id, className: 'input-field', style: { flex: 1, minWidth: 0 }, value,
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+      h('input', { id, className: 'input-field', style: { flex: '1 1 140px', minWidth: 0 }, value,
         type: reveal && !stored ? 'text' : 'password', autoComplete: 'new-password', 'aria-invalid': !!error,
         placeholder: cleared.current ? '保存后清空已存的 Key' : '可留空',
         onFocus: event => stored && event.target.select(),
         onChange: event => onChange(event.target.value),
         onBlur: () => { if (!value && !cleared.current && lastMask.current) onChange(lastMask.current) },
       }),
-      !stored && value && h('button', { type: 'button', className: 'btn-glass text-sm', style: { flexShrink: 0 },
-        'aria-label': reveal ? '隐藏 API Key' : '显示 API Key', onClick: () => setReveal(!reveal) }, reveal ? '隐藏' : '显示'),
-      (value || lastMask.current) && h('button', { type: 'button', className: 'btn-glass text-sm', style: { flexShrink: 0 },
-        'aria-label': '清空 API Key', onClick: () => { cleared.current = true; lastMask.current = undefined; onChange('') } }, '清空'),
+      (showReveal || showClear) && h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, marginLeft: 'auto' } },
+        showReveal && h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn,
+          'aria-label': reveal ? '隐藏 API Key' : '显示 API Key', onClick: () => setReveal(!reveal) }, reveal ? '隐藏' : '显示'),
+        showClear && h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn,
+          'aria-label': '清空 API Key', onClick: () => { cleared.current = true; lastMask.current = undefined; onChange('') } }, '清空'),
+      ),
     ),
     stored && h('span', { className: 'text-theme-muted', style: mutedStyle }, '已保存；输入新 Key 可替换。'),
     error && h('span', { style: errorStyle }, error),
@@ -266,56 +351,90 @@ function AiEditor({ ai, source, schema, errors, onUpdate, onRemove, embedded = f
   }
   const modelErrors = Object.entries(errors).filter(([path]) => path === 'models' || path.startsWith('models.')).map(([, error]) => error)
 
-  return h('section', { className: embedded ? undefined : 'rounded-xl border border-theme-divider', style: { padding: embedded ? 0 : 20, display: 'grid', gap: 20 },
+  const apiType = effectiveApiType(ai)
+  const isGemini = apiType === 'gemini'
+  const isAnthropic = apiType === 'anthropic'
+  const changeApiType = nextType => {
+    onUpdate(previous => {
+      const currentUrl = (previous.baseUrl ?? '').trim()
+      let nextUrl = previous.baseUrl ?? ''
+      if (nextType === 'gemini' && (!currentUrl || currentUrl === DEFAULT_ANTHROPIC_URL)) nextUrl = DEFAULT_GEMINI_URL
+      else if (nextType === 'anthropic' && (!currentUrl || currentUrl === DEFAULT_GEMINI_URL)) nextUrl = DEFAULT_ANTHROPIC_URL
+      else if (nextType === 'openai' && (currentUrl === DEFAULT_GEMINI_URL || currentUrl === DEFAULT_ANTHROPIC_URL)) nextUrl = ''
+      return { ...previous, apiType: nextType, baseUrl: nextUrl }
+    })
+  }
+  const changeBaseUrl = baseUrl => {
+    onUpdate(previous => ({
+      ...previous,
+      baseUrl,
+      ...(previous.apiType !== 'gemini' && isOfficialGeminiNativeUrl(baseUrl) ? { apiType: 'gemini' } : {}),
+      ...(previous.apiType !== 'anthropic' && isOfficialAnthropicNativeUrl(baseUrl) ? { apiType: 'anthropic' } : {}),
+    }))
+  }
+
+  return h('section', { className: embedded ? undefined : 'rounded-xl border border-theme-divider', style: { padding: embedded ? 0 : 'clamp(14px, 3.5vw, 20px)', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 20, minWidth: 0 },
     'aria-label': `服务 ${ai.name || '未命名'}` },
     !embedded && h('div', { style: { ...line, justifyContent: 'space-between' } },
-      h('h4', { className: 'text-theme font-semibold', style: { margin: 0, overflowWrap: 'anywhere' } }, ai.name || '新服务'),
-      h('button', { type: 'button', className: 'btn-glass text-sm text-red-500', onClick: onRemove,
+      h('h4', { className: 'text-theme font-semibold', style: { margin: 0, overflowWrap: 'anywhere', flex: '1 1 140px', minWidth: 0 } }, ai.name || '新服务'),
+      h('button', { type: 'button', className: 'btn-glass text-sm text-red-500', style: nowrapBtn, onClick: onRemove,
         'aria-label': `删除服务 ${ai.name || '未命名'}` }, '删除服务'),
     ),
     errors[''] && h('span', { style: errorStyle }, errors['']),
     h(TextField, { label: '服务名称', value: ai.name, onChange: name => patch({ name }), error: errors.name,
-      placeholder: '例如：DeepSeek', hint: '其他插件按这个名称选择服务；改名后需要重新选择。' }),
-    h(TextField, { label: '接口地址', value: ai.baseUrl, onChange: baseUrl => patch({ baseUrl }), error: errors.baseUrl,
-      type: 'url', placeholder: 'https://api.deepseek.com/v1',
-      hint: '填写 OpenAI 兼容接口的基础地址，例如 https://api.deepseek.com/v1。' }),
+      placeholder: isGemini ? '例如：Gemini' : isAnthropic ? '例如：Claude' : '例如：DeepSeek', hint: '其他插件按这个名称选择服务；改名后需要重新选择。' }),
+    h('div', { style: stack },
+      h('span', { className: 'text-sm font-medium text-theme-secondary' }, '接口类型'),
+      h(SelectInput, { value: apiType, options: API_TYPE_OPTIONS, onChange: changeApiType }),
+      errors.apiType && h('span', { style: errorStyle }, errors.apiType),
+    ),
+    h(TextField, { label: '接口地址', value: ai.baseUrl, onChange: changeBaseUrl, error: errors.baseUrl,
+      type: 'url', placeholder: isGemini ? DEFAULT_GEMINI_URL : isAnthropic ? DEFAULT_ANTHROPIC_URL : 'https://api.deepseek.com/v1',
+      hint: isGemini
+        ? '填写 Gemini 原生接口基础地址（官方默认 https://generativelanguage.googleapis.com/v1beta 或自建反代地址），认证通过 x-goog-api-key 发送。'
+        : isAnthropic
+          ? '填写 Anthropic 原生接口基础地址（官方默认 https://api.anthropic.com/v1 或自建反代地址），认证通过 x-api-key 和 anthropic-version 发送。'
+          : '填写 OpenAI 兼容接口的基础地址，例如 https://api.deepseek.com/v1。' }),
     h(ApiKeyField, { value: ai.apiKey, onChange: apiKey => patch({ apiKey }), error: errors.apiKey }),
     h('div', { style: { ...stack, gap: 12 } },
       h('div', { style: { ...line, justifyContent: 'space-between' } },
         h('span', { className: 'text-sm font-medium text-theme-secondary' }, `模型列表（${models.length}）`),
-        h('button', { type: 'button', className: 'btn-glass text-sm', disabled: discovery?.pending || !ai.baseUrl?.trim(), onClick: discover },
+        h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn, disabled: discovery?.pending || !ai.baseUrl?.trim(), onClick: discover },
           discovery?.pending ? '获取中…' : '自动获取模型'),
       ),
       h('span', { className: 'text-theme-muted', style: mutedStyle }, '获取和测试都使用当前填写的设置，无需先保存。其他插件各自选择这里的模型。'),
-      h('div', { role: 'status', 'aria-live': 'polite' },
+      h('div', { role: 'status', 'aria-live': 'polite', style: { minWidth: 0 } },
         discovery?.error ? h('span', { style: errorStyle }, discovery.error)
           : discovery?.message && h('span', { className: 'text-theme-secondary', style: mutedStyle }, discovery.message),
       ),
       models.length ? h('div', { className: 'rounded-lg border border-theme-divider', style: { maxHeight: 360, overflowY: 'auto' } },
         models.map(model => h('div', { key: model, className: 'border-theme-divider', style: { padding: '10px 12px', borderBottomWidth: 1 } },
-          h('div', { style: { ...line, flexWrap: 'nowrap' } },
-            h('code', { className: 'text-sm text-theme', style: { flex: 1, minWidth: 0, overflowWrap: 'anywhere' } }, model),
-            h('button', { type: 'button', className: 'btn-glass text-xs', disabled: results[model]?.pending,
-              style: { flexShrink: 0 }, 'aria-label': `测试模型 ${model}`, onClick: () => test(model) }, results[model]?.pending ? '测试中…' : '测试'),
-            h('button', { type: 'button', className: 'btn-glass text-xs', style: { flexShrink: 0 },
-              'aria-label': `删除模型 ${model}`, onClick: () => removeModel(model) }, '删除'),
+          h('div', { style: { ...line, justifyContent: 'space-between' } },
+            h('code', { className: 'text-sm text-theme', style: { flex: '1 1 150px', minWidth: 0, overflowWrap: 'anywhere' } }, model),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, marginLeft: 'auto' } },
+              h('button', { type: 'button', className: 'btn-glass text-xs', disabled: results[model]?.pending,
+                style: nowrapBtn, 'aria-label': `测试模型 ${model}`, onClick: () => test(model) }, results[model]?.pending ? '测试中…' : '测试'),
+              h('button', { type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                'aria-label': `删除模型 ${model}`, onClick: () => removeModel(model) }, '删除'),
+            ),
           ),
           results[model] && h('div', { role: 'status', 'aria-live': 'polite', style: { marginTop: 8 } }, h(TestResult, { result: results[model], signature })),
         )),
       ) : h('div', { className: 'text-theme-muted rounded-lg bg-theme-item', style: { padding: 16, fontSize: 13 } }, '还没有模型，点击自动获取，或在下方手动添加。'),
-      h('div', { style: { display: 'flex', gap: 8 } },
-        h('input', { className: 'input-field text-sm', style: { flex: 1, minWidth: 0 }, value: modelName,
-          'aria-label': `为 ${ai.name || '新服务'} 添加模型`, placeholder: '模型名称，例如 deepseek-chat',
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+        h('input', { className: 'input-field text-sm', style: { flex: '1 1 130px', minWidth: 0 }, value: modelName,
+          'aria-label': `为 ${ai.name || '新服务'} 添加模型`, placeholder: isGemini ? '模型名称，例如 gemini-2.5-flash' : isAnthropic ? '模型名称，例如 claude-sonnet-4-5' : '模型名称，例如 deepseek-chat',
           onChange: event => { setModelName(event.target.value); setModelError('') },
           onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); addModel() } } }),
-        h('button', { type: 'button', className: 'btn-glass text-sm', style: { flexShrink: 0 }, disabled: !modelName.trim(), onClick: addModel }, '添加模型'),
+        h('button', { type: 'button', className: 'btn-glass text-sm', style: { ...nowrapBtn, marginLeft: 'auto' }, disabled: !modelName.trim(), onClick: addModel }, '添加模型'),
       ),
       (modelError || modelErrors.length > 0) && h('span', { style: errorStyle }, modelError || modelErrors.join('；')),
     ),
-    schema && h('details', { className: 'rounded-lg border border-theme-divider' },
-      h('summary', { className: 'text-sm font-medium text-theme-secondary', style: { padding: '12px 14px', cursor: 'pointer' } }, '更多设置'),
-      h('div', { style: { padding: '0 14px 14px' } }, h(SchemaForm, { schema, value: editableAi(ai),
-        fields: ['proxy', 'timeout', 'headers', 'body'], errors, onChange: next => onUpdate(() => next) })),
+    schema && h('details', { className: 'rounded-lg border border-theme-divider', style: { minWidth: 0 } },
+      h('summary', { className: 'text-sm font-medium text-theme-secondary', style: { padding: '12px clamp(10px, 3vw, 14px)', cursor: 'pointer' } }, '更多设置'),
+      h('div', { style: { padding: '0 clamp(10px, 3vw, 14px) clamp(10px, 3vw, 14px)' } }, h(SchemaForm, { schema, value: editableAi(ai),
+        fields: (isGemini || isAnthropic) ? ['proxy', 'timeout', 'tools', 'headers', 'body'] : ['proxy', 'timeout', 'tools', 'sendReasoning', 'headers', 'body'],
+        errors, onChange: next => onUpdate(() => next) })),
     ),
   )
 }
@@ -342,7 +461,7 @@ function ProviderEditor({ value, onChange, schema, errors = {}, actions }) {
   const addProvider = () => {
     editor.current.rows.push({ id: ++nextRowId, source: undefined })
     write({ ...editor.current.value, ais: [...(editor.current.value?.ais ?? []),
-      { name: '', baseUrl: '', apiKey: '', models: [], proxy: true, timeout: 120000, headers: {}, body: {} }] })
+      { name: '', apiType: 'openai', baseUrl: '', apiKey: '', models: [], proxy: true, timeout: 120000, headers: {}, body: {} }] })
   }
   const removeProvider = id => {
     const current = editor.current
@@ -358,7 +477,7 @@ function ProviderEditor({ value, onChange, schema, errors = {}, actions }) {
   if (value?.default && !options.some(option => option.value === value.default)) options.push({ value: value.default, label: `${value.default}（服务已不存在）` })
   const itemSchema = endpointSchema(schema)
 
-  return h('div', { style: { display: 'grid', gap: 20 } },
+  return h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 20, minWidth: 0 } },
     errors[''] && h('span', { style: errorStyle }, errors['']),
     !ais.length && h('div', { className: 'rounded-xl bg-theme-item text-theme-muted', style: { padding: 24, textAlign: 'center' } }, '还没有服务。添加接口地址和 Key，再获取或添加模型。'),
     ais.map((ai, index) => {
@@ -377,13 +496,14 @@ function ProviderEditor({ value, onChange, schema, errors = {}, actions }) {
       errors.default && h('span', { style: errorStyle }, errors.default),
     ),
     h('div', { style: { ...line, justifyContent: 'space-between' } },
-      h('button', { type: 'button', className: 'btn-glass', onClick: addProvider }, '添加服务'),
+      h('button', { type: 'button', className: 'btn-glass', style: nowrapBtn, onClick: addProvider }, '添加服务'),
       actions && h('div', { style: { marginLeft: 'auto', minWidth: 0 } }, actions),
     ),
   )
 }
 
 function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onClose, returnFocus }) {
+  const ctx = usePluginContext()
   const [draft, setDraft] = useState(() => editableAi(dialog.original ?? { name: '', baseUrl: '' }))
   const [localErrors, setLocalErrors] = useState({})
   const [submitError, setSubmitError] = useState('')
@@ -456,19 +576,20 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
   }
 
   return createPortal(h('div', {
+    'data-plugin-ui': ctx.plugin.name,
     style: { position: 'fixed', inset: 0, zIndex: 10000, display: 'flex', alignItems: 'center', justifyContent: 'center',
-      padding: 16, background: 'rgba(0, 0, 0, 0.35)', backdropFilter: 'blur(4px)' },
+      padding: 'clamp(10px, 3vw, 16px)', background: 'rgba(0, 0, 0, 0.35)', WebkitBackdropFilter: 'blur(4px)', backdropFilter: 'blur(4px)' },
     onMouseDown: event => { if (event.target === event.currentTarget) close() },
   }, h('form', { ref: panel, role: 'dialog', 'aria-modal': true, 'aria-labelledby': titleId, tabIndex: -1,
     className: 'card glass-thick', noValidate: true, onSubmit: confirm,
-    style: { width: removing ? 440 : 680, maxWidth: '100%', maxHeight: 'calc(100dvh - 32px)', display: 'flex', flexDirection: 'column', overflow: 'hidden', outline: 'none' },
+    style: { width: removing ? 440 : 680, maxWidth: '100%', maxHeight: 'calc(100dvh - 24px)', display: 'flex', flexDirection: 'column', overflow: 'hidden', outline: 'none' },
   },
-  h('div', { className: 'border-theme-divider', style: { ...line, justifyContent: 'space-between', padding: '18px 20px', borderBottomWidth: 1, flexShrink: 0 } },
-    h('h3', { id: titleId, className: 'text-lg font-semibold text-theme', style: { margin: 0 } }, title),
+  h('div', { className: 'border-theme-divider', style: { ...line, flexWrap: 'nowrap', justifyContent: 'space-between', padding: 'clamp(12px, 3vw, 18px) clamp(14px, 4vw, 20px)', borderBottomWidth: 1, flexShrink: 0 } },
+    h('h3', { id: titleId, className: 'text-lg font-semibold text-theme', style: { margin: 0, flex: 1, minWidth: 0, overflowWrap: 'anywhere' } }, title),
     h('button', { type: 'button', className: 'btn-glass', 'aria-label': '关闭弹框', disabled, onClick: close,
-      style: { padding: 8, display: 'flex' } }, h('span', { 'aria-hidden': true, style: { width: 18, fontSize: 24, lineHeight: '18px' } }, '×')),
+      style: { padding: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 } }, h('span', { 'aria-hidden': true, style: { width: 18, fontSize: 24, lineHeight: '18px' } }, '×')),
   ),
-  h('div', { style: { padding: 20, overflowY: 'auto', minHeight: 0, overscrollBehavior: 'contain' } },
+  h('div', { style: { padding: 'clamp(14px, 4vw, 20px)', overflowY: 'auto', minHeight: 0, overscrollBehavior: 'contain' } },
     (stale || submitError) && h('p', { style: { ...errorStyle, margin: '0 0 16px' }, role: 'alert' },
       stale ? '配置已更新，请取消并重新打开编辑。' : submitError),
     removing
@@ -480,9 +601,9 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
           onUpdate: update => { setDraft(previous => editableAi(update(previous))); setLocalErrors({}); setSubmitError('') } }),
       ),
   ),
-  h('div', { className: 'border-theme-divider', style: { ...line, justifyContent: 'flex-end', padding: '16px 20px', borderTopWidth: 1, flexShrink: 0 } },
-    h('button', { type: 'button', className: 'btn-glass', disabled, onClick: close, 'data-initial-focus': removing ? true : undefined }, '取消'),
-    h('button', { type: 'submit', className: 'btn-primary', disabled: disabled || stale },
+  h('div', { className: 'border-theme-divider', style: { ...line, justifyContent: 'flex-end', padding: 'clamp(12px, 3vw, 16px) clamp(14px, 4vw, 20px)', borderTopWidth: 1, flexShrink: 0 } },
+    h('button', { type: 'button', className: 'btn-glass', style: nowrapBtn, disabled, onClick: close, 'data-initial-focus': removing ? true : undefined }, '取消'),
+    h('button', { type: 'submit', className: 'btn-primary', style: nowrapBtn, disabled: disabled || stale },
       disabled ? '保存中…' : removing ? '删除服务' : '确定'),
   ),
   )), document.body)
@@ -490,17 +611,19 @@ function ServiceDialog({ dialog, schema, errors, stale, disabled, onConfirm, onC
 
 function ServiceSummary({ ai, isDefault, disabled, error, onEdit, onRemove, onDefault }) {
   const models = modelsOf(ai)
+  const isGemini = effectiveApiType(ai) === 'gemini'
   return h('section', { className: 'rounded-xl border border-theme-divider', 'aria-label': `服务 ${ai.name}`,
-    style: { padding: 20, display: 'grid', gap: 16, minWidth: 0 } },
+    style: { padding: 'clamp(14px, 4vw, 20px)', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, minWidth: 0 } },
     h('div', { style: { ...line, justifyContent: 'space-between' } },
-      h('div', { style: { ...line, minWidth: 0 } },
+      h('div', { style: { ...line, flex: '1 1 140px', minWidth: 0 } },
         h('h4', { className: 'font-semibold text-theme', style: { margin: 0, overflowWrap: 'anywhere' } }, ai.name || '未命名服务'),
-        isDefault && h('span', { className: 'text-xs text-theme-secondary bg-theme-item rounded-full', style: { padding: '3px 8px' } }, '默认服务'),
+        isGemini && h('span', { className: 'text-xs text-theme-secondary bg-theme-item rounded-full', style: { padding: '3px 8px', whiteSpace: 'nowrap', flexShrink: 0 } }, 'Gemini'),
+        isDefault && h('span', { className: 'text-xs text-theme-secondary bg-theme-item rounded-full', style: { padding: '3px 8px', whiteSpace: 'nowrap', flexShrink: 0 } }, '默认服务'),
       ),
       h('div', { style: line },
-        h('button', { type: 'button', className: 'btn-glass text-sm', disabled, onClick: onEdit, 'aria-label': `编辑服务 ${ai.name}` }, '编辑'),
-        !isDefault && h('button', { type: 'button', className: 'btn-glass text-sm', disabled, onClick: onDefault, 'aria-label': `将 ${ai.name} 设为默认服务` }, '设为默认'),
-        h('button', { type: 'button', className: 'btn-glass text-sm text-red-500', disabled, onClick: onRemove, 'aria-label': `删除服务 ${ai.name}` }, '删除'),
+        h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn, disabled, onClick: onEdit, 'aria-label': `编辑服务 ${ai.name}` }, '编辑'),
+        !isDefault && h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn, disabled, onClick: onDefault, 'aria-label': `将 ${ai.name} 设为默认服务` }, '设为默认'),
+        h('button', { type: 'button', className: 'btn-glass text-sm text-red-500', style: nowrapBtn, disabled, onClick: onRemove, 'aria-label': `删除服务 ${ai.name}` }, '删除'),
       ),
     ),
     h('span', { className: 'text-sm text-theme-muted', style: { overflowWrap: 'anywhere' } }, ai.baseUrl),
@@ -615,20 +738,18 @@ function ProviderPage() {
     return general && !own[''] ? { ...own, '': general } : own
   }
 
-  return h('div', { className: 'card', style: { padding: 24 } },
-    h('div', { style: { ...line, marginBottom: 24, gap: 12 } },
-      h('div', { className: 'gradient-primary-br text-white rounded-xl', style: { display: 'grid', placeItems: 'center', width: 48, height: 48, flexShrink: 0 } }, h(Icon, { name: 'brain', size: 24 })),
-      h('div', { style: { flex: '1 1 180px', minWidth: 0 } },
-        h('h3', { className: 'text-lg font-semibold text-theme', style: { margin: 0 } }, 'AI 服务'),
-        h('p', { className: 'text-sm text-theme-secondary', style: { margin: '4px 0 0' } }, '管理多个服务及各自的模型；其他插件在自己的设置中选择使用。'),
-      ),
-      h('button', { ref: addButton, type: 'button', className: 'btn-glass', disabled: !config.value || config.saving || !!config.error,
-        style: { marginLeft: 'auto', flexShrink: 0 }, onClick: () => open('add') }, '添加服务'),
+  return h('div', { className: 'card', style: { padding: 'clamp(16px, 4.5vw, 24px)', minWidth: 0 } },
+    h('div', { className: 'ai-header' },
+      h('div', { className: 'gradient-primary-br text-white rounded-xl ai-header-icon' }, h(Icon, { name: 'brain', size: 22 })),
+      h('h3', { className: 'text-lg font-semibold text-theme ai-header-title' }, 'AI 服务'),
+      h('p', { className: 'text-sm text-theme-secondary ai-header-desc' }, '管理多个服务及各自的模型；其他插件在自己的设置中选择使用。'),
+      h('button', { ref: addButton, type: 'button', className: 'btn-glass ai-header-action', disabled: !config.value || config.saving || !!config.error,
+        style: nowrapBtn, onClick: () => open('add') }, '添加服务'),
     ),
     config.error ? h('p', { style: errorStyle, role: 'alert' }, config.error)
       : !config.value ? h('p', { className: 'text-theme-muted' }, '加载中…')
-        : !ais.length ? h('div', { className: 'rounded-xl bg-theme-item text-theme-muted', style: { padding: 32, textAlign: 'center', fontSize: 14 } }, '还没有服务，点击「添加服务」开始配置。')
-          : h('div', { style: { display: 'grid', gap: 16 } }, ais.map((ai, index) => h(ServiceSummary, {
+        : !ais.length ? h('div', { className: 'rounded-xl bg-theme-item text-theme-muted', style: { padding: 'clamp(20px, 5vw, 32px)', textAlign: 'center', fontSize: 14 } }, '还没有服务，点击「添加服务」开始配置。')
+          : h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, minWidth: 0 } }, ais.map((ai, index) => h(ServiceSummary, {
             key: state.rows[index].id, ai, isDefault: index === defaultIndex, disabled: config.saving,
             error: Object.values(rowErrors(index))[0],
             onEdit: () => open('edit', state.rows[index].id), onRemove: () => open('remove', state.rows[index].id),
@@ -637,7 +758,7 @@ function ProviderPage() {
     (errors[''] || errors.ais) && h('p', { style: errorStyle, role: 'alert' }, errors[''] || errors.ais),
     // Changes save as they are made; only one whose save failed is left to save again
     config.value && !config.error && dirty && h('div', { style: { ...line, justifyContent: 'flex-end', marginTop: 24 } },
-      h('button', { type: 'button', className: 'btn-primary', disabled: config.saving, onClick: save }, config.saving ? '保存中…' : '重新保存'),
+      h('button', { type: 'button', className: 'btn-primary', style: nowrapBtn, disabled: config.saving, onClick: save }, config.saving ? '保存中…' : '重新保存'),
     ),
     dialog && h(ServiceDialog, { dialog, schema: config.schema, errors: dialogErrors(),
       // Its own save reloads the config before it closes: that is no change made elsewhere
@@ -647,6 +768,7 @@ function ProviderPage() {
 }
 
 export default function apply(ctx) {
+  ctx.style?.('layout', headerCss, { scope: 'plugin', when: 'loaded' })
   ctx.config(ProviderEditor)
   ctx.page({ id: 'settings', title: 'AI 服务', icon: 'brain', component: ProviderPage, settings: true })
   ctx.field('ai', AiField)

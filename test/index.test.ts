@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTestApp, type TestApp } from '@luckylillia-dev/plugin-sdk/testing'
 import * as Provider from '../src/index.js'
 import { AiProviderService } from '../src/provider.js'
-import type { AiError } from '../src/types.js'
+import type { AiError, ChatMessage, StreamChunk, ToolCall, ToolSpec } from '../src/types.js'
 import { ProxyAgent } from 'undici'
-import { completion, FakeAnswer, FakeCall, PNG, startConnectProxy, startFakeAi } from './fakeAi.js'
+import { completion, delta, FakeAnswer, FakeCall, PNG, startConnectProxy, startFakeAi, streamed, toolCompletion } from './fakeAi.js'
 
 let app: TestApp
 let fake: Awaited<ReturnType<typeof startFakeAi>>
@@ -47,8 +47,8 @@ const failure = (promise: Promise<unknown>) => promise.then(() => {
 
 const piece = (content: string) => JSON.stringify({ choices: [{ delta: { content } }] })
 
-async function collect(stream: AsyncIterable<string>): Promise<string[]> {
-  const pieces: string[] = []
+async function collect<T>(stream: AsyncIterable<T>): Promise<T[]> {
+  const pieces: T[] = []
   for await (const item of stream) pieces.push(item)
   return pieces
 }
@@ -91,8 +91,8 @@ describe('the AI provider', () => {
       max_tokens: 5,
     })
     expect(app.ctx.ai.list()).toEqual([
-      { name: 'a', models: ['a-model'], model: 'a-model', proxy: true },
-      { name: 'b', models: ['b-model'], model: 'b-model', proxy: true },
+      { name: 'a', models: ['a-model'], model: 'a-model', proxy: true, tools: true },
+      { name: 'b', models: ['b-model'], model: 'b-model', proxy: true, tools: true },
     ])
     expect(app.ctx.ai.get()?.name).toBe('b')
   })
@@ -111,7 +111,7 @@ describe('the AI provider', () => {
     })) })
     const listed = app.ctx.ai.list()
     endpoints.forEach((_, index) => {
-      const expected = { name: `endpoint-${index}`, models: [], model: '', proxy: true, provider: 'openai' }
+      const expected = { name: `endpoint-${index}`, models: [], model: '', proxy: true, tools: true, provider: 'openai' }
       expect(listed[index]).toEqual(expected)
       expect(app.ctx.ai.get(expected.name)).toEqual(expected)
     })
@@ -146,7 +146,7 @@ describe('the AI provider', () => {
     await mount({ ais: endpoints.map((baseUrl, index) => ai(`OpenAI ${index}`, { baseUrl, models: ['gpt-4o'] })) })
     const listed = app.ctx.ai.list()
     endpoints.forEach((_, index) => {
-      const expected = { name: `OpenAI ${index}`, models: ['gpt-4o'], model: 'gpt-4o', proxy: true }
+      const expected = { name: `OpenAI ${index}`, models: ['gpt-4o'], model: 'gpt-4o', proxy: true, tools: true }
       expect(listed[index]).toEqual(expected)
       expect(listed[index]).not.toHaveProperty('provider')
       expect(app.ctx.ai.get(expected.name)).toEqual(expected)
@@ -183,8 +183,8 @@ describe('the AI provider', () => {
     expect(Provider.Config({ ais: [legacy] } as never).ais[0].models).toBeUndefined()
     await mount({ ais: [legacy, ai('cleared', { model: 'retired-model', models: [] })] })
     expect(app.ctx.ai.list()).toEqual([
-      { name: 'old', models: ['old-model'], model: 'old-model', proxy: true },
-      { name: 'cleared', models: [], model: '', proxy: true },
+      { name: 'old', models: ['old-model'], model: 'old-model', proxy: true, tools: true },
+      { name: 'cleared', models: [], model: '', proxy: true, tools: true },
     ])
     expect(await app.ctx.ai.chat('x')).toMatchObject({ model: 'old-model' })
     expect(await failure(app.ctx.ai.chat('x', { ai: 'cleared' }))).toMatchObject({ kind: 'config', message: expect.stringContaining('没有可用模型') })
@@ -229,7 +229,7 @@ describe('the AI provider', () => {
     expect(fake.calls[0]).toMatchObject({ path: '/draft/chat/completions', headers: { authorization: 'Bearer typed-key', 'x-current': 'yes' }, json: { model: 'picked', enable_thinking: false } })
     expect(fake.calls[1]).toMatchObject({ path: '/v1/chat/completions', headers: { authorization: 'Bearer key-saved' }, json: { model: 'saved-model' } })
     expect(connections).toEqual([{ proxyAgent: '' }, { proxyAgent: undefined }])
-    expect(app.ctx.ai.list()).toEqual([{ name: 'saved', model: 'saved-model', models: ['saved-model'], proxy: true }])
+    expect(app.ctx.ai.list()).toEqual([{ name: 'saved', model: 'saved-model', models: ['saved-model'], proxy: true, tools: true }])
     expect([...(app.ctx.get('ai') as AiProviderService).stats]).toEqual([['saved', { calls: 1, failures: 0, latency: expect.any(Number) }]])
   })
 
@@ -481,6 +481,157 @@ describe('the AI provider', () => {
     expect(fake.calls).toHaveLength(4)
   })
 
+  it('switches to /responses when /chat/completions directs to /v1/responses, and caches the model', async () => {
+    const tools: ToolSpec[] = [{ name: 'ping', description: 'ping', parameters: { type: 'object', properties: { host: { type: 'string' } } } }]
+    answer = (call) => {
+      if (call.path === '/v1/chat/completions') {
+        return {
+          status: 400,
+          json: {
+            error: {
+              message: "Function tools with reasoning_effort are not supported for gpt-6.2-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+              type: 'invalid_request_error',
+            },
+          },
+        }
+      }
+      if (call.path === '/v1/responses') {
+        if (call.json.stream) {
+          return {
+            sse: [
+              `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: 'response.reasoning_summary_text.delta', delta: '思考一下' })}\n\n`,
+              `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'ping', arguments: '' } })}\n\n`,
+              `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_1', delta: '{"host":' })}\n\n`,
+              `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_1', delta: '"1.1.1.1"}' })}\n\n`,
+              `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: '正在测试' })}\n\n`,
+              `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', model: 'gpt-6.2-sol', status: 'completed', usage: { input_tokens: 15, output_tokens: 8 }, output: [] } })}\n\n`,
+            ],
+          }
+        }
+        return {
+          json: {
+            id: 'resp_2',
+            model: 'gpt-6.2-sol',
+            status: 'completed',
+            usage: { input_tokens: 20, output_tokens: 5 },
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '延迟 10ms' }] }],
+          },
+        }
+      }
+      return { status: 404, json: { error: { message: 'not found' } } }
+    }
+
+    await mount({ ais: [ai('o', { models: ['gpt-6.2-sol'] })] })
+    const chunks = []
+    for await (const chunk of app.ctx.ai.streamChat([{ role: 'user', content: 'ping 一下' }], {
+      tools,
+      body: { stream_options: { include_usage: true } },
+    })) {
+      chunks.push(chunk)
+    }
+
+    expect(fake.calls.map(c => c.path)).toEqual(['/v1/chat/completions', '/v1/responses'])
+    expect(fake.calls[1].json.stream_options).toBeUndefined()
+    expect(fake.calls[1].json.tools).toEqual([{
+      type: 'function',
+      name: 'ping',
+      description: 'ping',
+      parameters: { type: 'object', properties: { host: { type: 'string' } } },
+      strict: false,
+    }])
+    expect(chunks.filter(c => c.type !== 'done')).toEqual([
+      { type: 'reasoning', text: '思考一下' },
+      { type: 'text', text: '正在测试' },
+      { type: 'tool-call', call: { id: 'call_1', name: 'ping', arguments: '{"host":"1.1.1.1"}' } },
+    ])
+    const done = chunks.at(-1)
+    expect(done).toMatchObject({
+      type: 'done',
+      result: {
+        text: '正在测试',
+        reasoning: '思考一下',
+        model: 'gpt-6.2-sol',
+        usage: { input: 15, output: 8 },
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'call_1', name: 'ping', arguments: '{"host":"1.1.1.1"}' }],
+      },
+    })
+
+    // Second call goes directly to /v1/responses (cached) with function_call + function_call_output
+    const followUp = await app.ctx.ai.chat([
+      { role: 'user', content: 'ping 一下' },
+      { role: 'assistant', content: '正在测试', toolCalls: [{ id: 'call_1', name: 'ping', arguments: '{"host":"1.1.1.1"}' }] },
+      { role: 'tool', toolCallId: 'call_1', content: '10ms' },
+    ], { tools })
+    expect(followUp).toMatchObject({ text: '延迟 10ms', usage: { input: 20, output: 5 }, finishReason: 'stop' })
+    expect(fake.calls.map(c => c.path)).toEqual(['/v1/chat/completions', '/v1/responses', '/v1/responses'])
+    expect(fake.calls[2].json.input).toEqual([
+      { type: 'message', role: 'user', content: 'ping 一下' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '正在测试' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'ping', arguments: '{"host":"1.1.1.1"}' },
+      { type: 'function_call_output', call_id: 'call_1', output: '10ms' },
+    ])
+  })
+
+  it('falls back to reasoning_effort=none on /chat/completions when /responses returns 404', async () => {
+    const tools: ToolSpec[] = [{ name: 'ping', description: 'ping', parameters: { type: 'object', properties: {} } }]
+    answer = (call) => {
+      if (call.path === '/v1/responses') return { status: 404, json: { error: { message: 'not found' } } }
+      if (call.json.reasoning_effort !== 'none') {
+        return {
+          status: 400,
+          json: {
+            error: {
+              message: "Function tools with reasoning_effort are not supported. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+              type: 'invalid_request_error',
+            },
+          },
+        }
+      }
+      return { json: completion('好的') }
+    }
+    await mount({ ais: [ai('o')] })
+    expect(await app.ctx.ai.chat('x', { tools })).toMatchObject({ text: '好的' })
+    expect(fake.calls.map(c => c.path)).toEqual(['/v1/chat/completions', '/v1/responses', '/v1/chat/completions'])
+    expect(fake.calls[2].json.reasoning_effort).toBe('none')
+  })
+
+  it('maps reasoningEffort to reasoning_effort on /chat/completions, reasoning.effort on /responses, and drops it when unsupported', async () => {
+    // 1. Non-reasoning model rejects reasoning_effort -> dropped automatically
+    answer = (call) => {
+      if ('reasoning_effort' in call.json) {
+        return {
+          status: 400,
+          json: { error: { message: "Unsupported parameter: 'reasoning_effort'", param: 'reasoning_effort', code: 'unsupported_parameter' } },
+        }
+      }
+      return { json: completion('普通模型回复') }
+    }
+    await mount({ ais: [ai('o', { models: ['gpt-plain', 'gpt-sol'] })] })
+    expect(await app.ctx.ai.chat('hi', { model: 'gpt-plain', reasoningEffort: 'medium' })).toMatchObject({ text: '普通模型回复' })
+    expect(fake.calls[0].json.reasoning_effort).toBe('medium')
+    expect(fake.calls[1].json.reasoning_effort).toBeUndefined()
+
+    // 2. Responses API receives reasoning: { effort } and no top-level reasoning_effort
+    answer = (call) => {
+      if (call.path === '/v1/chat/completions') {
+        return { status: 400, json: { error: { message: 'This model is only supported in v1/responses.' } } }
+      }
+      return {
+        json: {
+          id: 'resp_r',
+          model: 'gpt-sol',
+          status: 'completed',
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '思考完成' }] }],
+        },
+      }
+    }
+    expect(await app.ctx.ai.chat('hi', { model: 'gpt-sol', reasoningEffort: 'medium' })).toMatchObject({ text: '思考完成' })
+    const respCall = fake.calls.find(c => c.path === '/v1/responses')!
+    expect(respCall.json.reasoning_effort).toBeUndefined()
+    expect(respCall.json.reasoning).toEqual({ effort: 'medium' })
+  })
+
   it('tries once more after a 5xx or a dropped connection', async () => {
     await mount({ ais: [ai('a')] })
     let trouble: FakeAnswer[] = [{ status: 503, json: { error: { message: 'overloaded' } } }]
@@ -521,5 +672,356 @@ describe('the AI provider', () => {
     expect(await failure(app.ctx.ai.chat('x'))).toMatchObject({ kind: 'quota', code: '1113' })
     answer = () => ({ status: 429, json: { error: { message: 'Quota exceeded for metric: requests per minute', code: 'rate_limit_exceeded' } } })
     expect(await failure(app.ctx.ai.chat('x'))).toMatchObject({ kind: 'rate-limit', code: 'rate_limit_exceeded' })
+  })
+})
+
+describe('tool calls', () => {
+  const tools: ToolSpec[] = [{
+    name: 'read', description: '读文件', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+  }]
+  const sentTools = [{ type: 'function', function: tools[0] }]
+  const called = (calls: ToolCall[]) => calls.map(call => ({ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } }))
+  const read: ToolCall = { id: 'call_1', name: 'read', arguments: '{"path":"a.ts"}' }
+  /** A tool loop as a caller keeps it, the thinking with each answer */
+  const history: ChatMessage[] = [
+    { role: 'user', content: '读 a.ts' },
+    { role: 'assistant', content: '', toolCalls: [read], reasoning: '先读文件' },
+    { role: 'tool', toolCallId: 'call_1', content: 'export {}' },
+    { role: 'assistant', content: '是空的', reasoning: '读完了' },
+    { role: 'user', content: '那 b.ts 呢' },
+  ]
+  const thoughts = [undefined, '先读文件', undefined, '读完了', undefined]
+  const none = history.map(() => undefined)
+  const reasoningSent = (call: FakeCall) => call.json.messages.map((message: Record<string, unknown>) => message.reasoning_content)
+  const done = (chunks: StreamChunk[]) => (chunks.at(-1) as Extract<StreamChunk, { type: 'done' }>).result
+
+  it('maps tools, the tool choice, calls and their results onto the request', async () => {
+    await mount({ ais: [ai('t', { body: { enable_thinking: false } })] })
+    const again: ToolCall = { id: 'call_2', name: 'read', arguments: '{}' }
+    await app.ctx.ai.chat([
+      { role: 'system', content: '你是助手' },
+      ...history.slice(0, 3),
+      { role: 'assistant', content: '再看看', toolCalls: [again] },
+      { role: 'tool', toolCallId: 'call_2', content: [{ type: 'text', text: '一' }, { type: 'text', text: '二' }] },
+      { role: 'assistant', content: '读完了' },
+    ], { tools, toolChoice: 'required', temperature: 0, maxTokens: 9, body: { parallel_tool_calls: false } })
+    expect(fake.calls[0].json).toEqual({
+      enable_thinking: false,
+      model: 't-model',
+      messages: [
+        { role: 'system', content: '你是助手' },
+        { role: 'user', content: '读 a.ts' },
+        // No reasoning_content: only DeepSeek takes it
+        { role: 'assistant', content: null, tool_calls: called([read]) },
+        { role: 'tool', tool_call_id: 'call_1', content: 'export {}' },
+        { role: 'assistant', content: '再看看', tool_calls: called([again]) },
+        { role: 'tool', tool_call_id: 'call_2', content: '一\n二' },
+        { role: 'assistant', content: '读完了' },
+      ],
+      tools: sentTools,
+      tool_choice: 'required',
+      temperature: 0,
+      max_tokens: 9,
+      parallel_tool_calls: false,
+    })
+    // The caller's body goes over them, a forced function too
+    const forced = { type: 'function', function: { name: 'read' } }
+    await app.ctx.ai.chat('x', { tools, toolChoice: 'auto', body: { tool_choice: forced } })
+    expect(fake.calls[1].json).toMatchObject({ tools: sentTools, tool_choice: forced })
+    // Providers refuse an empty list, and a choice without tools: neither is sent
+    await app.ctx.ai.chat('x', { tools: [], toolChoice: 'none' })
+    await app.ctx.ai.chat('x', { toolChoice: 'none' })
+    expect(fake.calls.slice(2).map(call => call.json)).toEqual([
+      { enable_thinking: false, model: 't-model', messages: [{ role: 'user', content: 'x' }] },
+      { enable_thinking: false, model: 't-model', messages: [{ role: 'user', content: 'x' }] },
+    ])
+  })
+
+  it('sends the images of tool results in a user message after the results', async () => {
+    await mount({ ais: [ai('t')] })
+    const shots: ToolCall[] = [{ id: 'a', name: 'shot', arguments: '{}' }, { id: 'b', name: 'shot', arguments: '{}' }, { id: 'c', name: 'read', arguments: '{}' }]
+    const last: ToolCall = { id: 'd', name: 'shot', arguments: '{}' }
+    await app.ctx.ai.chat([
+      { role: 'user', content: '截图看看' },
+      { role: 'assistant', content: '', toolCalls: shots },
+      { role: 'tool', toolCallId: 'a', content: [{ type: 'text', text: '第一张' }, { type: 'image', data: PNG }] },
+      { role: 'tool', toolCallId: 'b', content: [{ type: 'image', url: 'https://x/y.jpg' }] },
+      { role: 'tool', toolCallId: 'c', content: 'plain' },
+      { role: 'user', content: '说说' },
+      { role: 'assistant', content: '', toolCalls: [last] },
+      { role: 'tool', toolCallId: 'd', content: [{ type: 'image', data: PNG, mime: 'image/webp' }] },
+    ], { tools })
+    const note = '[1 image(s) in the user message after the tool results]'
+    const base64 = PNG.toString('base64')
+    expect(fake.calls[0].json.messages.slice(2)).toEqual([
+      { role: 'tool', tool_call_id: 'a', content: `第一张\n${note}` },
+      { role: 'tool', tool_call_id: 'b', content: note },
+      { role: 'tool', tool_call_id: 'c', content: 'plain' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Images from tool call a:' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${base64}` } },
+          { type: 'text', text: 'Images from tool call b:' },
+          { type: 'image_url', image_url: { url: 'https://x/y.jpg' } },
+        ],
+      },
+      { role: 'user', content: '说说' },
+      { role: 'assistant', content: null, tool_calls: called([last]) },
+      { role: 'tool', tool_call_id: 'd', content: note },
+      // Last in the history, they still come after the results
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'Images from tool call d:' }, { type: 'image_url', image_url: { url: `data:image/webp;base64,${base64}` } }],
+      },
+    ])
+  })
+
+  it('reads the calls in an answer, their arguments as the model wrote them', async () => {
+    await mount({ ais: [ai('t')] })
+    // Cut off, so no JSON: passed on as it is, for the caller to tell the model
+    const broken: ToolCall = { id: 'call_2', name: 'write', arguments: '{"path": "b.ts", "content": "x' }
+    answer = () => ({ json: toolCompletion([read, broken], { reasoning: '读一个写一个' }) })
+    expect(await app.ctx.ai.chat('x', { tools })).toEqual({
+      text: '',
+      ai: 't',
+      model: 'fake-model',
+      usage: { input: 12, output: 3 },
+      finishReason: 'tool_calls',
+      reasoning: '读一个写一个',
+      toolCalls: [read, broken],
+      raw: toolCompletion([read, broken], { reasoning: '读一个写一个' }),
+    })
+    answer = () => ({ json: toolCompletion([read], { content: '<think>想</think>我先读' }) })
+    expect(await app.ctx.ai.chat('x', { tools })).toMatchObject({ text: '我先读', reasoning: '想', toolCalls: [read] })
+    // Some give no id, or the arguments as an object; calls of other kinds of tools are not ours
+    answer = () => ({
+      json: {
+        model: 'm',
+        choices: [{
+          message: {
+            role: 'assistant',
+            tool_calls: [
+              { type: 'function', function: { name: 'read', arguments: { path: 'a.ts' } } },
+              { id: 'x', type: 'custom', custom: { name: 'grammar', input: '' } },
+            ],
+          },
+          finish_reason: 'stop',
+        }],
+      },
+    })
+    const loose = await app.ctx.ai.chat('x', { tools })
+    expect(loose).toMatchObject({ text: '', finishReason: 'stop', toolCalls: [{ id: expect.stringMatching(/^call_\w+$/), name: 'read', arguments: '{"path":"a.ts"}' }] })
+    expect(loose.toolCalls).toHaveLength(1)
+    // Neither a message nor a call is still no answer
+    answer = () => ({ json: { choices: [{ message: { role: 'assistant', content: null, tool_calls: [] }, finish_reason: 'length' }] } })
+    expect(await failure(app.ctx.ai.chat('x', { tools }))).toMatchObject({ kind: 'response', message: 't gave no message in its answer (finish_reason: length)' })
+  })
+
+  it('streams the text and the thinking as they come, and each call once all of it came', async () => {
+    await mount({ ais: [ai('t')] })
+    const chunk = (fields: Record<string, unknown>, finish: string | null = null) => delta(fields, finish, 'live-model')
+    answer = () => ({
+      sse: [
+        chunk({ role: 'assistant', content: '' }),
+        chunk({ reasoning_content: '先读' }),
+        chunk({ reasoning_content: '再写' }),
+        chunk({ content: '我来' }),
+        chunk({ content: '处理' }),
+        chunk({ tool_calls: [{ index: 0, id: 'call_a', type: 'function', function: { name: 'read', arguments: '' } }] }),
+        chunk({ tool_calls: [{ index: 0, function: { arguments: '{"pa' } }] }),
+        chunk({ tool_calls: [{ index: 1, id: 'call_b', type: 'function', function: { name: 'write', arguments: '{"path":' } }] }),
+        // The first call goes on after the second began, and two come in one chunk
+        chunk({ tool_calls: [{ index: 0, function: { arguments: 'th":"a.ts"}' } }] }),
+        chunk({ tool_calls: [{ index: 1, function: { arguments: '"b.ts"}' } }, { index: 2, id: 'call_c', type: 'function', function: { name: 'list', arguments: '{}' } }] }),
+        chunk({}, 'tool_calls'),
+        JSON.stringify({ id: 'chatcmpl-1', choices: [], usage: { prompt_tokens: 20, completion_tokens: 9 } }),
+        '[DONE]',
+      ],
+    })
+    const calls: ToolCall[] = [
+      { id: 'call_a', name: 'read', arguments: '{"path":"a.ts"}' },
+      { id: 'call_b', name: 'write', arguments: '{"path":"b.ts"}' },
+      { id: 'call_c', name: 'list', arguments: '{}' },
+    ]
+    expect(await collect(app.ctx.ai.streamChat('x', { tools }))).toEqual([
+      { type: 'reasoning', text: '先读' },
+      { type: 'reasoning', text: '再写' },
+      { type: 'text', text: '我来' },
+      { type: 'text', text: '处理' },
+      ...calls.map(call => ({ type: 'tool-call', call })),
+      {
+        type: 'done',
+        result: {
+          text: '我来处理',
+          ai: 't',
+          model: 'live-model',
+          usage: { input: 20, output: 9 },
+          finishReason: 'tool_calls',
+          reasoning: '先读再写',
+          toolCalls: calls,
+          raw: {
+            id: 'chatcmpl-1',
+            object: 'chat.completion',
+            model: 'live-model',
+            choices: [{ index: 0, message: { role: 'assistant', content: '我来处理', reasoning_content: '先读再写', tool_calls: called(calls) }, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 20, completion_tokens: 9 },
+          },
+        },
+      },
+    ])
+    expect(fake.calls[0].json).toMatchObject({ stream: true, tools: sentTools })
+    expect(fake.calls[0].json).not.toHaveProperty('stream_options')
+    // A call the stream stopped in is never given, and the wait for the next piece runs out
+    answer = () => ({ sse: [chunk({ content: '写' }), chunk({ tool_calls: [{ index: 0, id: 'call_d', function: { name: 'write', arguments: '{"pa' } }] })], hold: true })
+    const seen: StreamChunk[] = []
+    const error = await failure((async () => {
+      for await (const item of app.ctx.ai.streamChat('x', { tools, timeout: 300 })) seen.push(item)
+    })())
+    expect(error).toMatchObject({ kind: 'timeout' })
+    expect(seen).toEqual([{ type: 'text', text: '写' }])
+  })
+
+  it('puts calls together without an index or an id, and passes broken arguments on', async () => {
+    await mount({ ais: [ai('t')] })
+    answer = () => ({
+      sse: [
+        delta({ tool_calls: [{ id: 'g1', function: { name: 'read', arguments: '{"path":"a"}' } }] }),
+        delta({ tool_calls: [{ id: 'g2', function: { name: 'read', arguments: '{"path":' } }] }),
+        delta({ tool_calls: [{ function: { arguments: '"b"}' } }] }),
+        '[DONE]',
+      ],
+    })
+    expect(done(await collect(app.ctx.ai.streamChat('x', { tools }))).toolCalls).toEqual([
+      { id: 'g1', name: 'read', arguments: '{"path":"a"}' },
+      { id: 'g2', name: 'read', arguments: '{"path":"b"}' },
+    ])
+    answer = () => ({ sse: [delta({ tool_calls: [{ index: 0, function: { name: 'read', arguments: '{}' } }] }), '[DONE]'] })
+    const chunks = await collect(app.ctx.ai.streamChat('x', { tools }))
+    expect(chunks[0]).toEqual({ type: 'tool-call', call: { id: expect.stringMatching(/^call_\w+$/), name: 'read', arguments: '{}' } })
+    // The id made up for it is the same in the result
+    expect(done(chunks).toolCalls).toEqual([(chunks[0] as Extract<StreamChunk, { type: 'tool-call' }>).call])
+    const broken: ToolCall = { id: 'call_x', name: 'write', arguments: '{"path": "a.ts", "content": "unterminated' }
+    answer = () => ({ sse: streamed({ calls: [broken], size: 4 }) })
+    expect(done(await collect(app.ctx.ai.streamChat('x', { tools }))).toolCalls).toEqual([broken])
+  })
+
+  it('gives a <think> block in a stream as thinking, and an answer given at once as chunks', async () => {
+    await mount({ ais: [ai('t')] })
+    answer = () => ({ sse: [piece('<thi'), piece('nk>\n想'), piece('想</th'), piece('ink>\n'), piece('好'), '[DONE]'] })
+    const chunks = await collect(app.ctx.ai.streamChat('x'))
+    expect(chunks.slice(0, -1)).toEqual([{ type: 'reasoning', text: '想想' }, { type: 'text', text: '好' }])
+    expect(done(chunks)).toMatchObject({ text: '好', reasoning: '想想', raw: { choices: [{ message: { content: '<think>\n想想</think>\n好' } }] } })
+    // One the stream ended in
+    answer = () => ({ sse: [piece('<think>想到一半'), '[DONE]'] })
+    expect(await collect(app.ctx.ai.streamChat('x'))).toEqual([
+      { type: 'reasoning', text: '想到一半' },
+      { type: 'done', result: expect.objectContaining({ text: '', reasoning: '想到一半' }) },
+    ])
+    answer = () => ({ json: toolCompletion([read], { content: '我先读', reasoning: '想' }) })
+    expect(await collect(app.ctx.ai.streamChat('x', { tools }))).toEqual([
+      { type: 'reasoning', text: '想' },
+      { type: 'text', text: '我先读' },
+      { type: 'tool-call', call: read },
+      { type: 'done', result: expect.objectContaining({ text: '我先读', reasoning: '想', toolCalls: [read], raw: toolCompletion([read], { content: '我先读', reasoning: '想' }) }) },
+    ])
+  })
+
+  it('sends the thinking back to DeepSeek in requests with tools, as its rules want', async () => {
+    await mount({
+      ais: [
+        ai('deepseek', { models: ['deepseek-v4-pro'] }),
+        ai('other'),
+        ai('forced', { sendReasoning: 'tools' }),
+        ai('off', { models: ['deepseek-v4-pro'], sendReasoning: 'never' }),
+      ],
+    })
+    // Every earlier answer's thinking, of answers without calls too; nothing for an answer that has none
+    await app.ctx.ai.chat([...history, { role: 'assistant', content: '没想' }, { role: 'user', content: '再说' }], { ai: 'deepseek', tools })
+    expect(reasoningSent(fake.calls[0])).toEqual([...thoughts, undefined, undefined])
+    await collect(app.ctx.ai.streamChat(history, { ai: 'deepseek', tools }))
+    // Without tools DeepSeek needs none and ignores it; a choice of none still carries the tools
+    await app.ctx.ai.chat(history, { ai: 'deepseek' })
+    await app.ctx.ai.chat(history, { ai: 'deepseek', tools, toolChoice: 'none' })
+    // Others get the field only when told to
+    await app.ctx.ai.chat(history, { ai: 'other', tools })
+    await app.ctx.ai.chat(history, { ai: 'forced', tools })
+    await app.ctx.ai.chat(history, { ai: 'forced' })
+    await app.ctx.ai.chat(history, { ai: 'off', tools })
+    // The model chosen for the call counts: a DeepSeek model served elsewhere
+    await app.ctx.ai.chat(history, { ai: 'other', model: 'deepseek-ai/DeepSeek-V3.2', tools })
+    expect(fake.calls.slice(1).map(reasoningSent)).toEqual([thoughts, none, thoughts, none, thoughts, none, none, thoughts])
+  })
+
+  it('knows DeepSeek by its address', async () => {
+    const proxy = await startConnectProxy()
+    const dispatcher = new ProxyAgent(proxy.url)
+    // Hosts only the proxy reaches: it tunnels them to the fake
+    const detach = app.ctx.on('http/fetch-init', (_url, init) => {
+      init.dispatcher = dispatcher
+    })
+    try {
+      const port = new URL(fake.url).port
+      await mount({
+        ais: [
+          ai('official', { baseUrl: `http://api.deepseek.com:${port}/v1`, models: ['any-model'] }),
+          ai('lookalike', { baseUrl: `http://api.deepseek.com.example:${port}/v1`, models: ['any-model'] }),
+        ],
+      })
+      await app.ctx.ai.chat(history, { ai: 'official', tools })
+      await app.ctx.ai.chat(history, { ai: 'lookalike', tools })
+      expect(proxy.tunnels.map(tunnel => tunnel.target)).toEqual([`api.deepseek.com:${port}`, `api.deepseek.com.example:${port}`])
+      expect(fake.calls.map(reasoningSent)).toEqual([thoughts, none])
+    } finally {
+      detach()
+      await dispatcher.close()
+      await proxy.close()
+    }
+  })
+
+  it('marks the services that take tools, as set', async () => {
+    await mount({ ais: [ai('a'), ai('b', { tools: false })] })
+    expect(app.ctx.ai.list().map(info => [info.name, info.tools])).toEqual([['a', true], ['b', false]])
+    expect(app.ctx.ai.get('b')?.tools).toBe(false)
+    // Only a mark: tools a caller sends still go
+    await app.ctx.ai.chat('x', { ai: 'b', tools })
+    expect(fake.calls[0].json.tools).toEqual(sentTools)
+    // Saved settings from before take the defaults
+    expect(Provider.Config({ ais: [{ name: 'old', baseUrl: 'https://api.deepseek.com/v1' }] } as never).ais[0]).toMatchObject({ tools: true, sendReasoning: 'auto' })
+    expect(() => Provider.Config({ ais: [{ name: 'a', baseUrl: 'https://x/v1', sendReasoning: 'sometimes' }] } as never)).toThrow()
+  })
+
+  it('keeps old callers as they were: stream() gives the text only, and no tools means no new fields', async () => {
+    await mount({ ais: [ai('t', { models: ['deepseek-v4-pro'] })] })
+    const old: ChatMessage[] = [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }]
+    await app.ctx.ai.chat(old)
+    expect(fake.calls[0].json).toEqual({ model: 'deepseek-v4-pro', messages: old })
+    answer = () => ({ sse: streamed({ reasoning: ['想'], content: ['你', '好'], calls: [read] }) })
+    expect(await collect(app.ctx.ai.stream('x'))).toEqual(['你', '好'])
+    expect(fake.calls[1].json).toEqual({ model: 'deepseek-v4-pro', messages: [{ role: 'user', content: 'x' }], stream: true })
+  })
+
+  it('stops a stream at the caller\'s abort without counting a failure, and asks again with the tools', async () => {
+    await mount({ ais: [ai('t')] })
+    answer = () => ({ sse: [delta({ content: '一' })], hold: true })
+    const controller = new AbortController()
+    const reason = new Error('user left')
+    const seen: StreamChunk[] = []
+    expect(await failure((async () => {
+      for await (const item of app.ctx.ai.streamChat('x', { signal: controller.signal })) {
+        seen.push(item)
+        controller.abort(reason)
+      }
+    })())).toBe(reason)
+    expect(seen).toEqual([{ type: 'text', text: '一' }])
+    expect((app.ctx.get('ai') as AiProviderService).stats.get('t')).toEqual({ calls: 1, failures: 0, latency: expect.any(Number) })
+    answer = call => ('max_tokens' in call.json
+      ? { status: 400, json: { error: { message: 'Unsupported parameter: \'max_tokens\'', param: 'max_tokens', code: 'unsupported_parameter' } } }
+      : { json: toolCompletion([read]) })
+    expect(await app.ctx.ai.chat('x', { tools, maxTokens: 5 })).toMatchObject({ toolCalls: [read] })
+    expect(fake.calls.slice(1).map(call => [call.json.tools, call.json.max_tokens, call.json.max_completion_tokens])).toEqual([
+      [sentTools, 5, undefined],
+      [sentTools, undefined, 5],
+    ])
   })
 })
