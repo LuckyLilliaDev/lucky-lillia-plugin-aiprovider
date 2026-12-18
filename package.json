@@ -21,7 +21,8 @@
   "files": [
     "lib",
     "src",
-    "webui"
+    "webui",
+    "assets"
   ],
   "scripts": {
     "build": "tsc -p .",
@@ -54,7 +55,7 @@
       "zh": "集中管理 AI 服务的接口地址、API Key 和模型列表，供其他插件选择使用。支持 OpenAI 兼容接口（DeepSeek 等）、Google Gemini 原生接口与 Anthropic Claude 原生接口，并可选向 Harness 提供跨模型调用工具",
       "en": "Configure AI service addresses, API keys and model lists for other plugins to choose from. Supports OpenAI-compatible, Google Gemini, and Anthropic Claude APIs, with optional Harness tools"
     },
-    "icon": "brain",
+    "icon": "assets/icon.svg",
     "service": {
       "implements": [
         "ai"
