@@ -46,7 +46,7 @@ function geminiReply(parts: Record<string, unknown>[], extra: Record<string, unk
   return {
     modelVersion: 'gemini-2.5-flash',
     candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
-    usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 35 },
+    usageMetadata: { promptTokenCount: 20, cachedContentTokenCount: 14, candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 35 },
     ...extra,
   }
 }
@@ -135,7 +135,7 @@ describe('Gemini native API support', () => {
       text: 'OK',
       ai: 'g',
       model: 'gemini-2.5-flash',
-      usage: { input: 20, output: 15 },
+      usage: { input: 20, output: 15, cacheRead: 14 },
       finishReason: 'stop',
     })
     expect(fake.calls[0].path).toBe('/v1beta/models/gemini-2.5-flash:generateContent')

@@ -461,7 +461,8 @@ function geminiUsageOf(usage: Record<string, any> | undefined): ChatResult['usag
   if (!usage || typeof usage !== 'object') return undefined
   const input = Number(usage.promptTokenCount) || 0
   const output = (Number(usage.candidatesTokenCount) || 0) + (Number(usage.thoughtsTokenCount) || 0)
-  return { input, output }
+  const cacheRead = Number(usage.cachedContentTokenCount) || 0
+  return { input, output, ...cacheRead > 0 ? { cacheRead } : {} }
 }
 
 function mapFinishReason(raw: unknown, hasToolCalls: boolean): string | undefined {

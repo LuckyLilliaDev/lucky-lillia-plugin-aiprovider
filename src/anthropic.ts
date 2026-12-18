@@ -270,13 +270,27 @@ export function anthropicRequestBody(
   }
 
   if (systemParts.length) {
-    body.system = systemParts.join('\n\n')
+    body.system = [{ type: 'text', text: systemParts.join('\n\n'), cache_control: { type: 'ephemeral' } }]
   }
 
   if (options.tools?.length) {
-    body.tools = options.tools.map(anthropicToolOf)
+    const tools = options.tools.map(anthropicToolOf)
+    tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } }
+    body.tools = tools
     const choice = anthropicToolChoiceOf(options.toolChoice)
     if (choice) body.tool_choice = choice
+  }
+
+  // Mark the latest non-thinking block in multi-turn conversations so the growing history prefix is cached
+  if (turns.length >= 2) {
+    const lastTurn = turns[turns.length - 1]
+    for (let i = lastTurn.content.length - 1; i >= 0; i--) {
+      const block = lastTurn.content[i]
+      if (block.type !== 'thinking' && block.type !== 'redacted_thinking') {
+        lastTurn.content[i] = { ...block, cache_control: { type: 'ephemeral' } }
+        break
+      }
+    }
   }
 
   if (options.temperature !== undefined) {
@@ -420,11 +434,16 @@ function mapStopReason(reason: unknown): string | undefined {
 
 function usageOf(usage: Record<string, any> | undefined): ChatResult['usage'] {
   if (!usage || typeof usage !== 'object') return undefined
-  const input = (Number(usage.input_tokens) || 0)
-    + (Number(usage.cache_creation_input_tokens) || 0)
-    + (Number(usage.cache_read_input_tokens) || 0)
+  const cacheWrite = Number(usage.cache_creation_input_tokens) || 0
+  const cacheRead = Number(usage.cache_read_input_tokens) || 0
+  const input = (Number(usage.input_tokens) || 0) + cacheWrite + cacheRead
   const output = Number(usage.output_tokens) || 0
-  return { input, output }
+  return {
+    input,
+    output,
+    ...cacheRead > 0 ? { cacheRead } : {},
+    ...cacheWrite > 0 ? { cacheWrite } : {},
+  }
 }
 
 export function anthropicAnswerOf(
@@ -487,6 +506,8 @@ export class StreamedAnthropicAnswer {
   private finalizedCalls?: ToolCall[]
   private inputTokens = 0
   private outputTokens = 0
+  private cacheReadTokens = 0
+  private cacheWriteTokens = 0
   private hasUsage = false
   private stopReason?: string
 
@@ -504,6 +525,8 @@ export class StreamedAnthropicAnswer {
           this.hasUsage = true
           this.inputTokens = u.input
           this.outputTokens = Math.max(this.outputTokens, u.output)
+          if (u.cacheRead) this.cacheReadTokens = u.cacheRead
+          if (u.cacheWrite) this.cacheWriteTokens = u.cacheWrite
         }
       }
       return
@@ -565,10 +588,16 @@ export class StreamedAnthropicAnswer {
       }
       if (event.usage && typeof event.usage === 'object') {
         this.hasUsage = true
+        if (typeof event.usage.cache_read_input_tokens === 'number') {
+          this.cacheReadTokens = event.usage.cache_read_input_tokens
+        }
+        if (typeof event.usage.cache_creation_input_tokens === 'number') {
+          this.cacheWriteTokens = event.usage.cache_creation_input_tokens
+        }
         if (typeof event.usage.input_tokens === 'number') {
           this.inputTokens = (Number(event.usage.input_tokens) || 0)
-            + (Number(event.usage.cache_creation_input_tokens) || 0)
-            + (Number(event.usage.cache_read_input_tokens) || 0)
+            + (Number(event.usage.cache_creation_input_tokens) || this.cacheWriteTokens)
+            + (Number(event.usage.cache_read_input_tokens) || this.cacheReadTokens)
         }
         if (typeof event.usage.output_tokens === 'number') {
           this.outputTokens = event.usage.output_tokens
@@ -606,7 +635,14 @@ export class StreamedAnthropicAnswer {
     for (const call of toolCalls) {
       content.push({ type: 'tool_use', id: call.id, name: call.name, input: parseToolInput(call.arguments) })
     }
-    const usage = this.hasUsage ? { input: this.inputTokens, output: this.outputTokens } : undefined
+    const usage = this.hasUsage
+      ? {
+          input: this.inputTokens,
+          output: this.outputTokens,
+          ...this.cacheReadTokens > 0 ? { cacheRead: this.cacheReadTokens } : {},
+          ...this.cacheWriteTokens > 0 ? { cacheWrite: this.cacheWriteTokens } : {},
+        }
+      : undefined
     return {
       text: this.text,
       ai: this.ai,

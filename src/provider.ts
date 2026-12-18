@@ -822,7 +822,21 @@ function answerOf(entry: AiEntry, data: Record<string, any> | undefined, model: 
 }
 
 function usageOf(usage: Record<string, any> | undefined): ChatResult['usage'] {
-  return usage ? { input: Number(usage.prompt_tokens) || 0, output: Number(usage.completion_tokens) || 0 } : undefined
+  if (!usage || typeof usage !== 'object') return undefined
+  const input = Number(usage.prompt_tokens) || 0
+  const output = Number(usage.completion_tokens) || 0
+  const cacheRead = Number(
+    usage.prompt_tokens_details?.cached_tokens
+    ?? usage.prompt_cache_hit_tokens
+    ?? usage.cache_read_input_tokens,
+  ) || 0
+  const cacheWrite = Number(usage.cache_creation_input_tokens) || 0
+  return {
+    input,
+    output,
+    ...cacheRead > 0 ? { cacheRead } : {},
+    ...cacheWrite > 0 ? { cacheWrite } : {},
+  }
 }
 
 /** Gemini's OpenAI-compatible endpoint attaches thought signatures under `extra_content.google.thought_signature` */

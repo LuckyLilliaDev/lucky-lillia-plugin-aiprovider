@@ -88,7 +88,9 @@ describe('aiprovider optional Harness tools (ai_list & ai_chat)', () => {
     expect(chatRes.content).toContain('[Claude/claude-fable-5-2 | 用量: 输入 1.2K / 输出 340]')
     expect(chatRes.content).toContain('Second opinion from Claude.')
     expect(fake.calls[0].path).toBe('/anthropic/v1/messages')
-    expect(fake.calls[0].json.system).toBe('Be a strict code reviewer.')
+    expect(fake.calls[0].json.system).toEqual([
+      { type: 'text', text: 'Be a strict code reviewer.', cache_control: { type: 'ephemeral' } },
+    ])
     expect(fake.calls[0].json.output_config).toEqual({ effort: 'low' })
 
     // Unknown service returns a clean tool error instead of throwing

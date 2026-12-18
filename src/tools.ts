@@ -126,8 +126,11 @@ export function registerAiTools(ctx: Context): void {
             ...maxTokens !== undefined ? { maxTokens } : {},
             signal: call.signal,
           })
+          const cachePart = result.usage?.cacheRead
+            ? ` / 缓存命中 ${formatTokens(result.usage.cacheRead)}${result.usage.input > 0 ? ` (${Math.round(result.usage.cacheRead / result.usage.input * 100)}%)` : ''}`
+            : ''
           const usageNote = result.usage
-            ? ` | 用量: 输入 ${formatTokens(result.usage.input)} / 输出 ${formatTokens(result.usage.output)}`
+            ? ` | 用量: 输入 ${formatTokens(result.usage.input)}${cachePart} / 输出 ${formatTokens(result.usage.output)}`
             : ''
           const header = `[${result.ai}/${result.model}${usageNote}]`
           const body = result.text.trim() || '（目标模型未返回文本内容）'

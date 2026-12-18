@@ -128,7 +128,7 @@ describe('Anthropic Messages API support', () => {
     expect(result.reasoning).toBe('Let me check weather.')
     expect(result.thoughtSignature).toBe('sig_abc123')
     expect(result.finishReason).toBe('tool_calls')
-    expect(result.usage).toEqual({ input: 40, output: 12 })
+    expect(result.usage).toEqual({ input: 40, output: 12, cacheRead: 10 })
     expect(result.toolCalls).toEqual([{
       id: 'toolu_1',
       name: 'get_weather',
@@ -141,13 +141,16 @@ describe('Anthropic Messages API support', () => {
     expect(call.headers['anthropic-version']).toBe('2023-06-01')
     expect(call.headers.authorization).toBeUndefined()
     expect(call.json.stream_options).toBeUndefined()
-    expect(call.json.system).toBe('You are concise.')
+    expect(call.json.system).toEqual([
+      { type: 'text', text: 'You are concise.', cache_control: { type: 'ephemeral' } },
+    ])
     expect(call.json.tool_choice).toEqual({ type: 'any' })
     expect(call.json.thinking).toEqual({ type: 'enabled', budget_tokens: 8192 })
     expect(call.json.max_tokens).toBeGreaterThan(8192)
     expect(call.json.tools[0]).toMatchObject({
       name: 'get_weather',
       input_schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] },
+      cache_control: { type: 'ephemeral' },
     })
     expect(call.json.messages[0].content).toEqual([
       { type: 'text', text: 'Look at this and check weather' },
@@ -233,7 +236,7 @@ describe('Anthropic Messages API support', () => {
     expect(done.result.reasoning).toBe('Step 1. ')
     expect(done.result.thoughtSignature).toBe('sig_part1_part2')
     expect(done.result.finishReason).toBe('tool_calls')
-    expect(done.result.usage).toEqual({ input: 55, output: 24 })
+    expect(done.result.usage).toEqual({ input: 55, output: 24, cacheWrite: 5 })
   })
 
   it('auto-drops thinking on HTTP 400 and discovers models via GET /v1/models with Anthropic headers', async () => {

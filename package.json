@@ -1,6 +1,6 @@
 {
   "name": "@luckylillia-dev/plugin-aiprovider",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Configure OpenAI-compatible and Google Gemini AI services and model lists for other plugins",
   "author": "linyuchen",
   "repository": {

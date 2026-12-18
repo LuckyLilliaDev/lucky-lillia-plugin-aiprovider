@@ -97,13 +97,22 @@ export interface ChatOptions {
   toolChoice?: 'auto' | 'none' | 'required'
 }
 
+export interface TokenUsage {
+  input: number
+  output: number
+  /** Input tokens served from provider prompt cache (a subset of `input`) */
+  cacheRead?: number
+  /** Input tokens written into provider prompt cache (e.g. Anthropic `cache_creation_input_tokens`) */
+  cacheWrite?: number
+}
+
 export interface ChatResult {
   /** The answer, without the thinking some models put before it */
   text: string
   ai: string
   /** As the provider names it in the answer */
   model: string
-  usage?: { input: number; output: number }
+  usage?: TokenUsage
   finishReason?: string
   /** The model's thinking: `reasoning_content`, Gemini thought parts, or a `<think>` block */
   reasoning?: string

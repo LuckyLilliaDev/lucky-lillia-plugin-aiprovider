@@ -128,10 +128,17 @@ export function responsesRequestBody(
 }
 
 function responsesUsageOf(usage: Record<string, any> | undefined): ChatResult['usage'] {
-  if (!usage) return undefined
+  if (!usage || typeof usage !== 'object') return undefined
+  const input = Number(usage.input_tokens ?? usage.prompt_tokens) || 0
+  const output = Number(usage.output_tokens ?? usage.completion_tokens) || 0
+  const cacheRead = Number(
+    usage.input_tokens_details?.cached_tokens
+    ?? usage.prompt_tokens_details?.cached_tokens,
+  ) || 0
   return {
-    input: Number(usage.input_tokens ?? usage.prompt_tokens) || 0,
-    output: Number(usage.output_tokens ?? usage.completion_tokens) || 0,
+    input,
+    output,
+    ...cacheRead > 0 ? { cacheRead } : {},
   }
 }
 
