@@ -353,6 +353,72 @@ describe('Gemini native API support', () => {
     expect(fake.calls.at(-1)!.json.generationConfig).toBeUndefined()
   })
 
+  it('retries with the dummy signature when Gemini refuses the thought signatures in the history as invalid', async () => {
+    await mount({ ais: [geminiAi('g', { models: ['gemini-4-hydrogen'] })] })
+    // What a relay spreading requests over several Google accounts answers, the upstream error wrapped as text
+    const refusal = { status: 400, json: { error: { code: 400, message: '{"error":{"code":400,"message":"Invalid thought signature.","status":"INVALID_ARGUMENT"}}', status: 'INVALID_ARGUMENT' } } }
+    const signatures = (call: FakeCall) => (call.json.contents as any[]).flatMap(item => item.parts)
+      .filter((part: any) => 'thoughtSignature' in part)
+      .map((part: any) => [part.functionCall ? 'call' : 'text', part.thoughtSignature])
+    const history: ChatMessage[] = [
+      { role: 'user', content: '在吗' },
+      { role: 'assistant', content: '在呢', thoughtSignature: 'stale-text-sig' },
+      { role: 'user', content: '帮我改下 a.ts' },
+      { role: 'assistant', content: '', toolCalls: [
+        { id: 'call_1', name: 'edit', arguments: '{"path":"a.ts"}', thoughtSignature: 'stale-call-sig' },
+        { id: 'call_2', name: 'plugin_list', arguments: '{}' },
+      ] },
+      { role: 'tool', toolCallId: 'call_1', name: 'edit', content: 'edited' },
+      { role: 'tool', toolCallId: 'call_2', name: 'plugin_list', content: '[]' },
+    ]
+    // Only the old signatures fail to verify; a new one would
+    answer = call => signatures(call).some(([, sig]) => sig.startsWith('stale-'))
+      ? refusal
+      : { json: geminiReply([{ text: '改好了' }]) }
+
+    const result = await app.ctx.ai.chat(history)
+    expect(result.text).toBe('改好了')
+    expect(fake.calls).toHaveLength(2)
+    expect(signatures(fake.calls[0])).toEqual([['text', 'stale-text-sig'], ['call', 'stale-call-sig']])
+    // The signed call gets the dummy, the text loses its signature, the unsigned parallel call stays as it was
+    expect(signatures(fake.calls[1])).toEqual([['call', 'skip_thought_signature_validator']])
+    const parts = (fake.calls[1].json.contents as any[]).flatMap(item => item.parts)
+    expect(parts.find((part: any) => part.functionCall?.name === 'plugin_list')).not.toHaveProperty('thoughtSignature')
+    expect(parts.find((part: any) => part.text === '在呢')).toEqual({ text: '在呢' })
+
+    // The next request of the session carries the same history: the refused signatures go at once, no second refusal
+    const next = await app.ctx.ai.chat([...history, { role: 'assistant', content: '改好了', thoughtSignature: 'fresh-sig' }, { role: 'user', content: '谢谢' }])
+    expect(next.text).toBe('改好了')
+    expect(fake.calls).toHaveLength(3)
+    // Only the new one, which nobody refused, is still sent
+    expect(signatures(fake.calls[2])).toEqual([['call', 'skip_thought_signature_validator'], ['text', 'fresh-sig']])
+
+    // Refused even with the dummies (already in place, the stale ones being remembered): not retried, the error comes through
+    answer = () => refusal
+    const before = fake.calls.length
+    expect(await failure(app.ctx.ai.chat(history))).toMatchObject({ status: 400, message: expect.stringContaining('Invalid thought signature') })
+    expect(fake.calls.length - before).toBe(1)
+  })
+
+  it('remembers refused signatures per AI: another AI still gets them', async () => {
+    await mount({ ais: [geminiAi('relay', { models: ['gemini-4-hydrogen'] }), geminiAi('google', { models: ['gemini-4-hydrogen'] })] })
+    const history: ChatMessage[] = [
+      { role: 'user', content: '在吗' },
+      { role: 'assistant', content: '在呢', thoughtSignature: 'google-sig' },
+      { role: 'user', content: 'hi' },
+    ]
+    answer = call => call.headers['x-goog-api-key'] === 'gkey-relay'
+      ? (JSON.stringify(call.json).includes('google-sig')
+        ? { status: 400, json: { error: { code: 400, message: 'Invalid thought signature.', status: 'INVALID_ARGUMENT' } } }
+        : { json: geminiReply([{ text: 'relay ok' }]) })
+      : { json: geminiReply([{ text: 'google ok' }]) }
+    expect((await app.ctx.ai.chat(history, { ai: 'relay' })).text).toBe('relay ok')
+    expect((await app.ctx.ai.chat(history, { ai: 'relay' })).text).toBe('relay ok')
+    expect((await app.ctx.ai.chat(history, { ai: 'google' })).text).toBe('google ok')
+    // relay: refused, retried, then sent without it at once; google still gets it
+    expect(fake.calls.map(call => JSON.stringify(call.json).includes('google-sig'))).toEqual([true, false, false, true])
+  })
+
   it('classifies Gemini 400 API_KEY_INVALID as auth and reports promptFeedback blocks', async () => {
     await mount({ ais: [geminiAi('g')] })
     answer = () => ({

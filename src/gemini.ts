@@ -408,6 +408,8 @@ export function geminiRequestBody(
 
 const THINKING_ERROR = /thinking[_ ]?(?:config|level|budget)|include[_ ]?thoughts|does not support thinking/i
 const SIGNATURE_ERROR = /unknown name ["']?thought_?signature["']?|cannot find field.*thought_?signature/i
+/** Gemini's own answer to a signature it can't verify: "Invalid thought signature." */
+export const INVALID_SIGNATURE_ERROR = /(?:invalid|corrupt\w*|mismatch\w*|not valid)\W+thought[_ ]?signature|thought[_ ]?signature\W+(?:is\s+)?(?:invalid|corrupt\w*|mismatch\w*|not valid)/i
 const TEMPERATURE_ERROR = /temperature/i
 
 /** Drops or downgrades Gemini fields rejected with HTTP 400 so models with different thinking support still work. */
@@ -429,6 +431,11 @@ export function withoutRefusedGemini(body: Record<string, unknown>, error: AiErr
     if (Object.keys(restGen).length) next.generationConfig = restGen
     else delete next.generationConfig
     return next
+  }
+
+  if (INVALID_SIGNATURE_ERROR.test(error.message) && Array.isArray(body.contents)) {
+    const contents = withoutSignatures(body.contents)
+    if (contents) return { ...body, contents }
   }
 
   if (SIGNATURE_ERROR.test(error.message) && Array.isArray(body.contents)) {
@@ -455,6 +462,42 @@ export function withoutRefusedGemini(body: Record<string, unknown>, error: AiErr
   }
 
   return undefined
+}
+
+/**
+ * A thought signature only verifies on the Google project that made it. After a switch of provider, key or model, or
+ * behind a relay that spreads requests over several accounts, those in the history are refused as invalid. On function
+ * calls, where Gemini 3 wants one, Google's documented dummy takes their place; elsewhere they go. Only those `refused`
+ * picks when given, else all. Undefined when nothing is left to replace, so a refusal of the dummies themselves is not
+ * retried again.
+ */
+export function withoutSignatures(contents: unknown[], refused?: (signature: string) => boolean): unknown[] | undefined {
+  let changed = false
+  const next = contents.map(item => {
+    if (!isPlainObject(item) || !Array.isArray(item.parts)) return item
+    const parts = item.parts.map(part => {
+      if (!isPlainObject(part) || !('thoughtSignature' in part)) return part
+      if (part.thoughtSignature === SKIP_THOUGHT_SIGNATURE) return part
+      if (refused && !refused(String(part.thoughtSignature))) return part
+      if ('functionCall' in part) {
+        changed = true
+        return { ...part, thoughtSignature: SKIP_THOUGHT_SIGNATURE }
+      }
+      changed = true
+      const { thoughtSignature: _removed, ...rest } = part
+      return rest
+    })
+    return { ...item, parts }
+  })
+  return changed ? next : undefined
+}
+
+/** The real signatures a request carries */
+export function signaturesIn(contents: unknown): string[] {
+  if (!Array.isArray(contents)) return []
+  return contents.flatMap(item => isPlainObject(item) && Array.isArray(item.parts) ? item.parts : [])
+    .map(part => isPlainObject(part) ? part.thoughtSignature : undefined)
+    .filter((sig): sig is string => typeof sig === 'string' && !!sig && sig !== SKIP_THOUGHT_SIGNATURE)
 }
 
 function geminiUsageOf(usage: Record<string, any> | undefined): ChatResult['usage'] {

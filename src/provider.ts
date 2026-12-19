@@ -6,7 +6,7 @@ import {
 } from './anthropic.js'
 import {
   geminiAnswerOf, geminiGeneratePath, geminiModelsPath, geminiRequestBody, isGeminiEndpoint,
-  isOfficialGeminiUrl, parseGeminiModels, StreamedGeminiAnswer, withoutRefusedGemini,
+  INVALID_SIGNATURE_ERROR, isOfficialGeminiUrl, parseGeminiModels, signaturesIn, StreamedGeminiAnswer, withoutRefusedGemini, withoutSignatures,
 } from './gemini.js'
 import { responsesAnswerOf, responsesRequestBody, StreamedResponseAnswer } from './responses.js'
 import type {
@@ -90,12 +90,20 @@ const ACCEPTS_REASONING_NONE = /set reasoning_effort to ['"]?none['"]?/i
  * `ctx.ai`. The settings come in a holder its entry updates in place, so a change of them reaches the plugins using
  * the provider without restarting them. Called through ctx it runs on a shadow: mutate fields, never reassign them.
  */
+/** Per AI, the most refused thought signatures remembered */
+const REFUSED_SIGNATURES_KEPT = 2000
+
 export class AiProviderService extends Service implements AiProviderApi {
   static inject = ['http']
 
   readonly stats = new Map<string, AiStats>()
   /** `${baseUrl}\0${model}` pairs known to require /responses */
   private readonly responsesModels = new Set<string>()
+  /**
+   * By AI name, the thought signatures it refused as invalid. The history harness keeps still has them, so without
+   * this every later request of the session would be refused once first.
+   */
+  private readonly refusedSignatures = new Map<string, Set<string>>()
 
   constructor(ctx: Context, private readonly settings: ProviderState) {
     super(ctx, 'ai')
@@ -168,8 +176,8 @@ export class AiProviderService extends Service implements AiProviderApi {
   private async chatViaGemini(
     entry: AiEntry, input: string | ChatMessage[], options: ChatOptions, model: string, signal: AbortSignal, recordStats: boolean,
   ): Promise<ChatResult> {
-    const body = geminiRequestBody(entry, input, options, model, sniff)
-    const response = await this.complete(entry, geminiGeneratePath(model, false), body, signal, options.signal, recordStats, withoutRefusedGemini)
+    const body = this.geminiBody(entry, input, options, model)
+    const response = await this.complete(entry, geminiGeneratePath(model, false), body, signal, options.signal, recordStats, this.geminiAdjust(entry))
     return geminiAnswerOf(entry, await readJson(response, entry, options.signal), model, msg => new AiError(msg, 'response', { ai: entry.name }))
   }
 
@@ -336,8 +344,8 @@ export class AiProviderService extends Service implements AiProviderApi {
     idle: IdleTimeout,
     signal: AbortSignal,
   ): AsyncGenerator<StreamChunk> {
-    const body = geminiRequestBody(entry, input, options, model, sniff)
-    const response = await this.complete(entry, geminiGeneratePath(model, true), body, signal, options.signal, true, withoutRefusedGemini)
+    const body = this.geminiBody(entry, input, options, model)
+    const response = await this.complete(entry, geminiGeneratePath(model, true), body, signal, options.signal, true, this.geminiAdjust(entry))
     if (response.headers.get('content-type')?.includes('application/json')) {
       const result = geminiAnswerOf(entry, await readJson(response, entry, options.signal), model, msg => new AiError(msg, 'response', { ai: entry.name }))
       if (result.reasoning) yield { type: 'reasoning', text: result.reasoning }
@@ -450,6 +458,36 @@ export class AiProviderService extends Service implements AiProviderApi {
    * reasoning models take no temperature and want max_completion_tokens), and once after a 5xx or a dropped
    * connection. A timeout is not tried again: that would double the wait.
    */
+  /** Signatures this AI refused before go at once, instead of after another refusal */
+  private geminiBody(entry: AiEntry, input: string | ChatMessage[], options: ChatOptions, model: string): Record<string, unknown> {
+    const body = geminiRequestBody(entry, input, options, model, sniff)
+    const refused = this.refusedSignatures.get(entry.name)
+    if (!refused?.size || !Array.isArray(body.contents)) return body
+    const contents = withoutSignatures(body.contents, sig => refused.has(sig))
+    return contents ? { ...body, contents } : body
+  }
+
+  private geminiAdjust(entry: AiEntry) {
+    return (body: Record<string, unknown>, error: AiError) => {
+      const next = withoutRefusedGemini(body, error)
+      if (next && INVALID_SIGNATURE_ERROR.test(error.message)) {
+        // Which one failed is not said: all of them went in the retry, all are remembered
+        const refused = this.refusedSignatures.get(entry.name) ?? new Set<string>()
+        for (const sig of signaturesIn(body.contents)) {
+          refused.delete(sig)
+          refused.add(sig)
+        }
+        // Oldest first: a long session keeps adding
+        for (const sig of refused) {
+          if (refused.size <= REFUSED_SIGNATURES_KEPT) break
+          refused.delete(sig)
+        }
+        this.refusedSignatures.set(entry.name, refused)
+      }
+      return next
+    }
+  }
+
   private async complete(
     entry: AiEntry,
     path: string,
